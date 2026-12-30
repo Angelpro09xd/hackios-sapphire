@@ -854,6 +854,7 @@ number(int value)
 struct service {
 	CFMutableDictionaryRef properties;
 	volatile bool opened;
+	volatile bool placed;           /* backboardd has said which way the display is ("GraphicsOrientation"): the touch screen is its */
 	volatile long long report_interval;     /* the "ReportInterval" a client last set (microseconds; -1: none yet) */
 	volatile int asked;             /* how many times a client has set it: a new one wants the current state */
 	IOHIDEventRef last;             /* the last event sent (the orientation's, the light's, the proximity's), for copyEvent */
@@ -905,6 +906,9 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
 	if (key != NULL && value != NULL && CFEqual(key, CFSTR("DeviceOpenedByEventSystem")) &&
 	    CFGetTypeID(value) == CFBooleanGetTypeID() && CFBooleanGetValue(value)) {
 		((struct service *)refcon)->opened = true;
+	}
+	if (key != NULL && value != NULL && CFEqual(key, CFSTR("GraphicsOrientation"))) {
+		((struct service *)refcon)->placed = true;
 	}
 	if (key != NULL && value != NULL && CFEqual(key, CFSTR("DetectionMode")) && CFGetTypeID(value) == CFNumberGetTypeID()) {
 		int mode = 0;
@@ -2106,6 +2110,7 @@ input_thread(__unused void *arg)
 	static const int types[] = { HID_CLIENT_SIMPLE, HID_CLIENT_RATE_CONTROLLED };
 	IOHIDEventSystemClientRef client = NULL;
 	IOHIDServiceClientRef screen = NULL, buttons = NULL;
+	struct service *screen_ours = NULL;
 	struct darwin_touch t;
 	unsigned count = 0, waking = 0;         /* waking: the fingers whose touch went into waking the display */
 	int device;
@@ -2140,7 +2145,7 @@ input_thread(__unused void *arg)
 		}
 		IOHIDEventSystemClientScheduleWithDispatchQueue(client, dispatch_queue_create("darwin.input",
 		    dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0)));
-		screen = make_service(client, "Darwin touch screen", HID_PAGE_DIGITIZER, HID_USAGE_TOUCH_SCREEN, true);
+		screen = make_service_kept(client, "Darwin touch screen", HID_PAGE_DIGITIZER, HID_USAGE_TOUCH_SCREEN, true, &screen_ours);
 		if (screen == NULL) {
 			say("darwin: input: a HID client of type %d may not create services\n", types[i]);
 		}
@@ -2159,6 +2164,34 @@ input_thread(__unused void *arg)
 	dispatch_semaphore_signal(input_services_made); /* see wait_for_als_arrival() */
 	if (screen == NULL) {
 		return NULL;
+	}
+	/*
+	 * Opened is not enough: backboardd gives the touch screen to the display it finds when the service comes, and when that is
+	 * the moment it makes the display (it opens the framebuffer just after us) the service can be left with none: every touch
+	 * is then sent and goes nowhere for the whole run. A service that has its display is told "GraphicsOrientation", within a
+	 * second or so; one that is not told is made again, the display being there by then.
+	 */
+	for (unsigned again = 0; again < 8; again++) {
+		for (int tenths = 0; tenths < 40 && !screen_ours->placed; tenths++) {
+			usleep(100000);
+		}
+		if (screen_ours->placed) {
+			say("darwin: input: the touch screen has its display (made again %u times)\n", again);
+			break;
+		}
+		struct service *ours = NULL;
+		IOHIDServiceClientRef other;
+
+		say("darwin: input: the touch screen has no display yet: making it again (%u)\n", again + 1);
+		IOHIDVirtualServiceClientRemove(screen);
+		other = make_service_kept(client, "Darwin touch screen", HID_PAGE_DIGITIZER, HID_USAGE_TOUCH_SCREEN, true, &ours);
+		if (other == NULL) {
+			say("darwin: input: no touch screen service any more\n");
+			return NULL;
+		}
+		CFRelease(screen);
+		screen = other;
+		screen_ours = ours;
 	}
 
 	/*

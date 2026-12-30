@@ -231,6 +231,61 @@ cell(const uint8_t *top, size_t stride, uint32_t cx, int v[4])
 	}
 }
 
+/*== apart ==*/
+#if defined(__aarch64__)
+#include <arm_neon.h>
+/*
+ * The moving picture in vectors: each pixel between the four cells around it (render_nv12_bilinear()'s picture, and in place
+ * of render_nv12_nearest()'s, whose edges were steps), eight at a time. The lines of cells are taken apart once and kept, a
+ * line of the picture is blended out of two of them, its columns picked by table look-ups worked out once; the lens
+ * shading's gains run straight between every eighth pixel's. 1654x1240 of 4000x3000 took 127 ms of processor on an SM6225 the way before.
+ */
+#define NEON_CELLS      8192
+
+/* a + d * t / 32768, rounded (ARMv8.0 has no one instruction for it) */
+static inline int16x8_t
+vqrdmlahq_portable(int16x8_t a, int16x8_t d, int16x8_t t)
+{
+	return vaddq_s16(a, vqrdmulhq_s16(d, t));
+}
+
+/* cells FROM (a multiple of 8) up to END of two lines of the sensor: red and blue twice their value, green the sum of its two; above black */
+static void
+cells_apart(const uint8_t *top, size_t stride, uint32_t from, uint32_t end, int r, int b, uint16_t *R, uint16_t *G, uint16_t *B)
+{
+	static const uint8_t high[16] = { 0, 255, 1, 255, 2, 255, 3, 255, 5, 255, 6, 255, 7, 255, 8, 255 };
+	static const uint8_t low[16] = { 4, 255, 4, 255, 4, 255, 4, 255, 9, 255, 9, 255, 9, 255, 9, 255 };
+	static const int16_t down[8] = { 0, -2, -4, -6, 0, -2, -4, -6 };
+	const uint8x16_t th = vld1q_u8(high), tl = vld1q_u8(low);
+	const int16x8_t sh = vld1q_s16(down);
+	const uint16x8_t three = vdupq_n_u16(3), black = vdupq_n_u16(64);
+
+	for (uint32_t cx = from; cx < end; cx += 8) {
+		const uint8_t *p = top + (size_t)cx / 4 * 10;
+		uint16x8_t c[4];
+
+		for (int l = 0; l < 2; l++, p += stride) {
+			uint8x16_t a = vld1q_u8(p), d = vld1q_u8(p + 10);
+			uint16x8_t v0 = vorrq_u16(vshlq_n_u16(vreinterpretq_u16_u8(vqtbl1q_u8(a, th)), 2),
+			    vandq_u16(vshlq_u16(vreinterpretq_u16_u8(vqtbl1q_u8(a, tl)), sh), three));
+			uint16x8_t v1 = vorrq_u16(vshlq_n_u16(vreinterpretq_u16_u8(vqtbl1q_u8(d, th)), 2),
+			    vandq_u16(vshlq_u16(vreinterpretq_u16_u8(vqtbl1q_u8(d, tl)), sh), three));
+
+			v0 = vqsubq_u16(v0, black);
+			v1 = vqsubq_u16(v1, black);
+			c[2 * l] = vuzp1q_u16(v0, v1);
+			c[2 * l + 1] = vuzp2q_u16(v0, v1);
+		}
+		uint16x8_t all = vaddq_u16(vaddq_u16(c[0], c[1]), vaddq_u16(c[2], c[3]));
+
+		vst1q_u16(R + cx, vshlq_n_u16(c[r], 1));
+		vst1q_u16(B + cx, vshlq_n_u16(c[b], 1));
+		vst1q_u16(G + cx, vsubq_u16(all, vaddq_u16(c[r], c[b])));
+	}
+}
+
+#endif
+
 float
 isp_sharpness(const struct darwin_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, float *level)
 {
@@ -254,9 +309,34 @@ isp_sharpness(const struct darwin_camera_frame *f, const uint8_t *raw, float x0,
 	 * not -- in the dark, at 32x and more, the steps from cell to cell were the noise's alone and the
 	 * focus went wherever it liked.
 	 */
+#if defined(__aarch64__)
+	/*== sharp ==*/
+	uint16_t *line = cells_w <= NEON_CELLS - 32 ? malloc(sizeof(uint16_t) * NEON_CELLS * 6) : NULL;
+#endif
 	for (uint32_t by = cy0; by + BLOCK <= cy1; by += BLOCK, rows++) {
+#if defined(__aarch64__)
+		uint32_t block[MAX_BLOCKS];
+
+		if (line != NULL) {
+			const uint32_t from = cx0 & ~7u, end = cx0 + blocks_w * BLOCK;
+
+			memset(block, 0, sizeof(uint32_t) * blocks_w);
+			for (uint32_t cy = by; cy < by + BLOCK; cy++) {
+				cells_apart(raw + (size_t)cy * 2 * f->stride, f->stride, from, end, r, b, line, line + NEON_CELLS, line + 2 * NEON_CELLS);
+				const uint16_t *green = line + NEON_CELLS + cx0;
+				for (uint32_t bx = 0; bx < blocks_w; bx++, green += 4) {
+					block[bx] += vaddlv_u16(vld1_u16(green));
+				}
+			}
+		}
+#endif
 		for (uint32_t bx = 0; bx < blocks_w; bx++) {
 			uint32_t g = 0;
+#if defined(__aarch64__)
+			if (line != NULL) {
+				g = block[bx];
+			} else
+#endif
 
 			for (uint32_t cy = by; cy < by + BLOCK; cy++) {
 				const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
@@ -282,6 +362,9 @@ isp_sharpness(const struct darwin_camera_frame *f, const uint8_t *raw, float x0,
 		}
 		memcpy(above, here, sizeof(float) * blocks_w);
 	}
+#if defined(__aarch64__)
+	free(line);
+#endif
 	double mean = n ? sum / n : 0;
 
 	if (level != NULL) {
@@ -399,7 +482,9 @@ isp_ae(struct isp *isp, const struct darwin_camera_frame *f, const struct isp_st
 	double now = (double)f->exposure_lines * f->gain / f->gain_unity * isp->digital, ratio, want;
 	double target = 0.15 * WHITE, mean = s->mean[1] * isp->digital > 0.5 ? s->mean[1] * isp->digital : 0.5;
 	double bright = s->bright * isp->digital;
-	uint32_t fast = f->frame_lines_min - f->margin, longest = isp->max_frame_lines ? isp->max_frame_lines : 2 * f->frame_lines_min;
+	uint32_t fast = f->frame_lines_min - f->margin, longest = isp->max_frame_lines ? isp->max_frame_lines : f->frame_lines_min * 5 / 4;
+	/* (the gain a frame has before it is made longer: a preview that keeps its 30 a second is worth more than its noise) */
+	const double most_gain = (double)f->gain_max / f->gain_unity, before = most_gain > 40 ? 40 : most_gain < 16 ? 16 : most_gain;
 	uint32_t lines, gain, frame_lines = 0;
 	double digital = 1;
 
@@ -419,7 +504,7 @@ isp_ae(struct isp *isp, const struct darwin_camera_frame *f, const struct isp_st
 	if (want <= fast) {
 		lines = want < 4 ? 4 : (uint32_t)want;
 		gain = f->gain_unity;
-	} else if (want <= (double)fast * 16) {
+	} else if (want <= (double)fast * before) {
 		lines = fast;
 		gain = (uint32_t)(want / fast * f->gain_unity);
 		/*
@@ -428,7 +513,7 @@ isp_ae(struct isp *isp, const struct darwin_camera_frame *f, const struct isp_st
 		 */
 		gain = gain > f->gain_max ? f->gain_max : gain;
 	} else {
-		lines = (uint32_t)(want / 16);
+		lines = (uint32_t)(want / before);
 		lines = lines > longest - f->margin ? longest - f->margin : lines < fast ? fast : lines;
 		frame_lines = lines + f->margin;
 		double g = want / lines;
@@ -1143,6 +1228,222 @@ render_nv12_bilinear(const struct isp *isp, const struct darwin_camera_frame *f,
 	return true;
 }
 
+/*== vectors ==*/
+#if defined(__aarch64__)
+struct neon_cols {                      /* eight pixels of a line: the cells they are between */
+	uint8x16_t      i0, i1;         /* (look-ups into the 16 cells from `base') */
+	int16x8_t       t;              /* the second's weight, of 32768 */
+	uint32_t        base;
+	uint8_t         seg;            /* the lens shading's place at the first of them */
+	float           fx;
+};
+
+static bool
+render_nv12_neon(const struct isp *isp, const struct darwin_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
+    uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
+{
+	uint32_t x0, y0, cw, ch, cells_w = f->width / 2, cells_h = f->height / 2, blocks = (width + 7) / 8;
+	int r, b;
+	struct pipe p;
+	int16_t m[3][3];
+
+	crop(isp, f, width, height, &x0, &y0, &cw, &ch);
+	if (width < 16 || width > NEON_CELLS - 32 || (width & 1) != 0 || cells_w < 32 || cells_h < 2 || cells_w > NEON_CELLS - 32 ||
+	    (uint64_t)cw * 10 > (uint64_t)width * 18) {
+		return false;                   /* (more than 1.8 cells a pixel: eight of them are not within 16 cells) */
+	}
+	cell_places(f->bayer, &r, &b);
+	pipe_init(isp, &p);
+
+	/* the matrix as whole numbers of 2^shift, for values that come times 4 */
+	float most = 0;
+	int shift = 18;
+	for (int i = 0; i < 9; i++) {
+		float v = fabsf(p.m[i / 3][i % 3]);
+
+		most = v > most ? v : most;
+	}
+	while (shift > 0 && most * (float)(1 << shift) / 4 > 16000) {
+		shift--;
+	}
+	for (int i = 0; i < 9; i++) {
+		float v = p.m[i / 3][i % 3] * (float)(1 << shift) / 4;
+
+		m[i / 3][i % 3] = (int16_t)(v > 16383 ? 16383 : v < -16383 ? -16383 : lrintf(v));
+	}
+
+	struct neon_cols *cols = NULL;
+	uint16_t *store = malloc(sizeof(uint16_t) * NEON_CELLS * 3 * 5);
+	uint8_t *rgb = malloc((size_t)NEON_CELLS * 6 + 2 * NEON_CELLS);
+	if (posix_memalign((void **)&cols, 16, sizeof(*cols) * (blocks + 1)) != 0 || store == NULL || rgb == NULL) {
+		free(cols), free(store), free(rgb);
+		return false;
+	}
+	uint32_t lo = cells_w, hi = 0;
+	for (uint32_t n = 0; n <= blocks; n++) {
+		uint32_t c0[8], c1[8], base = ~0u;
+		int16_t t[8];
+		uint8_t i0[16], i1[16];
+
+		for (uint32_t j = 0; j < 8; j++) {
+			uint32_t x = n * 8 + j, xs;
+
+			x = x > width - 1 ? width - 1 : x;
+			xs = isp->turned ? width - 1 - x : x;
+			float fx = x0 + (xs + 0.5f) * cw / width - 0.5f, tx;
+			fx = fx < 0 ? 0 : fx;
+			c0[j] = (uint32_t)fx > cells_w - 1 ? cells_w - 1 : (uint32_t)fx;
+			c1[j] = c0[j] + 1 > cells_w - 1 ? cells_w - 1 : c0[j] + 1;
+			tx = (fx - c0[j]) * 32768;
+			t[j] = (int16_t)(tx > 32767 ? 32767 : tx);
+			base = c0[j] < base ? c0[j] : base;
+			hi = c1[j] > hi ? c1[j] : hi;
+		}
+		lo = base < lo ? base : lo;
+		for (int j = 0; j < 8; j++) {
+			i0[2 * j] = (uint8_t)((c0[j] - base) * 2), i0[2 * j + 1] = i0[2 * j] + 1;
+			i1[2 * j] = (uint8_t)((c1[j] - base) * 2), i1[2 * j + 1] = i1[2 * j] + 1;
+		}
+		cols[n].i0 = vld1q_u8(i0);
+		cols[n].i1 = vld1q_u8(i1);
+		cols[n].t = vld1q_s16(t);
+		cols[n].base = base;
+		float gx = (float)c0[0] / (cells_w - 1) * (LSC_W - 1);
+		int seg = (int)gx;
+		seg = seg > LSC_W - 2 ? LSC_W - 2 : seg;
+		cols[n].seg = (uint8_t)seg;
+		cols[n].fx = gx - seg;
+	}
+	lo &= ~7u;
+	hi = (hi + 8) & ~7u;                    /* (whole groups of 8 cells; the sensors' lines are) */
+	hi = hi > cells_w ? cells_w : hi;
+
+	static const int16_t eighths[8] = { 0, 4096, 8192, 12288, 16384, 20480, 24576, 28672 };
+	const int16x8_t lane = vld1q_s16(eighths);
+	const int32x4_t back = vdupq_n_s32(-shift);
+	const uint16x8_t top_of_curve = vdupq_n_u16(4095);
+	int32_t held[4] = { -1, -1, -1, -1 };
+	uint16_t *mixed = store + (size_t)NEON_CELLS * 12;
+	uint8_t *line[2][3], *yo = rgb + (size_t)NEON_CELLS * 6, *uvo = yo + NEON_CELLS;
+
+	for (int i = 0; i < 6; i++) {
+		line[i / 3][i % 3] = rgb + (size_t)NEON_CELLS * i;
+	}
+	for (uint32_t row = first_row & ~1u; row < end_row && row < height; row += 2) {
+		const uint32_t lines = row + 1 < height ? 2 : 1;
+		int16_t gain[3][NEON_CELLS / 8 + 2];
+
+		for (uint32_t l = 0; l < lines; l++) {
+			uint32_t rs = isp->turned ? height - 1 - (row + l) : row + l, need[2];
+			float fy = y0 + (rs + 0.5f) * ch / height - 0.5f;
+			const uint16_t *at[2];
+
+			fy = fy < 0 ? 0 : fy;
+			need[0] = (uint32_t)fy > cells_h - 1 ? cells_h - 1 : (uint32_t)fy;
+			need[1] = need[0] + 1 > cells_h - 1 ? cells_h - 1 : need[0] + 1;
+			uint32_t ty = (uint32_t)((fy - need[0]) * 32 + 0.5f);
+			ty = ty > 32 ? 32 : ty;
+			for (int n = 0; n < 2; n++) {
+				const uint32_t q = need[n] & 3;         /* (each line of cells its own place of four) */
+				uint16_t *R = store + (size_t)q * 3 * NEON_CELLS;
+
+				if (held[q] != (int32_t)need[n]) {
+					cells_apart(raw + (size_t)need[n] * 2 * f->stride, f->stride, lo, hi, r, b, R, R + NEON_CELLS,
+					    R + 2 * NEON_CELLS);
+					held[q] = (int32_t)need[n];
+				}
+				at[n] = R;
+			}
+			if (l == 0) {
+				float gy = (float)need[0] / (cells_h - 1) * (LSC_H - 1);
+				int sy = (int)gy;
+
+				sy = sy > LSC_H - 2 ? LSC_H - 2 : sy;
+				gy -= sy;
+				for (int c = 0; c < 3; c++) {
+					float g[LSC_W];
+
+					for (int k = 0; k < LSC_W; k++) {
+						g[k] = isp->lsc.on ? (isp->lsc.gain[c][sy][k] * (1 - gy) + isp->lsc.gain[c][sy + 1][k] * gy) * 4096 : 4096;
+					}
+					for (uint32_t n = 0; n <= blocks; n++) {
+						float v = g[cols[n].seg] + (g[cols[n].seg + 1] - g[cols[n].seg]) * cols[n].fx;
+
+						gain[c][n] = (int16_t)(v > 32767 ? 32767 : v);
+					}
+				}
+			}
+			for (int c = 0; c < 3; c++) {
+				const uint16_t *A = at[0] + (size_t)c * NEON_CELLS, *C = at[1] + (size_t)c * NEON_CELLS;
+				uint16_t *M = mixed + (size_t)c * NEON_CELLS;
+
+				for (uint32_t cx = lo; cx < hi; cx += 8) {
+					vst1q_u16(M + cx, vshrq_n_u16(vmlaq_n_u16(vmulq_n_u16(vld1q_u16(A + cx), (uint16_t)(32 - ty)),
+					    vld1q_u16(C + cx), (uint16_t)ty), 1));
+				}
+			}
+			for (uint32_t n = 0; n < blocks; n++) {
+				const struct neon_cols *k = &cols[n];
+				int16x8_t v[3];
+
+				for (int c = 0; c < 3; c++) {
+					uint8x16x2_t s = vld1q_u8_x2((const uint8_t *)(mixed + (size_t)c * NEON_CELLS + k->base));
+					int16x8_t a = vreinterpretq_s16_u8(vqtbl2q_u8(s, k->i0)), d = vreinterpretq_s16_u8(vqtbl2q_u8(s, k->i1));
+					int16x8_t g = vqrdmlahq_portable(vdupq_n_s16(gain[c][n]), vdupq_n_s16((int16_t)(gain[c][n + 1] - gain[c][n])), lane);
+
+					a = vqrdmlahq_portable(a, vsubq_s16(d, a), k->t);
+					v[c] = vqdmulhq_s16(a, g);
+				}
+				for (int c = 0; c < 3; c++) {
+					int32x4_t l0 = vmull_n_s16(vget_low_s16(v[0]), m[c][0]), h0 = vmull_high_n_s16(v[0], m[c][0]);
+					uint16_t i[8];
+					uint8_t *o = line[l][c] + n * 8;
+
+					l0 = vmlal_n_s16(l0, vget_low_s16(v[1]), m[c][1]);
+					h0 = vmlal_high_n_s16(h0, v[1], m[c][1]);
+					l0 = vmlal_n_s16(l0, vget_low_s16(v[2]), m[c][2]);
+					h0 = vmlal_high_n_s16(h0, v[2], m[c][2]);
+					vst1q_u16(i, vminq_u16(vcombine_u16(vqmovun_s32(vrshlq_s32(l0, back)), vqmovun_s32(vrshlq_s32(h0, back))), top_of_curve));
+					o[0] = isp->gamma[i[0]], o[1] = isp->gamma[i[1]], o[2] = isp->gamma[i[2]], o[3] = isp->gamma[i[3]];
+					o[4] = isp->gamma[i[4]], o[5] = isp->gamma[i[5]], o[6] = isp->gamma[i[6]], o[7] = isp->gamma[i[7]];
+				}
+			}
+			/* its luma */
+			const uint8x8_t kr = vdup_n_u8(video_range ? 66 : 77), kg = vdup_n_u8(video_range ? 129 : 150), kb = vdup_n_u8(video_range ? 25 : 29);
+			const uint8x16_t from = vdupq_n_u8(video_range ? 16 : 0);
+			for (uint32_t x = 0; x < width; x += 16) {
+				uint8x16_t R = vld1q_u8(line[l][0] + x), G = vld1q_u8(line[l][1] + x), B = vld1q_u8(line[l][2] + x);
+				uint16x8_t a = vmlal_u8(vmlal_u8(vmull_u8(vget_low_u8(R), kr), vget_low_u8(G), kg), vget_low_u8(B), kb);
+				uint16x8_t d = vmlal_u8(vmlal_u8(vmull_u8(vget_high_u8(R), kr), vget_high_u8(G), kg), vget_high_u8(B), kb);
+
+				vst1q_u8(yo + x, vaddq_u8(vcombine_u8(vrshrn_n_u16(a, 8), vrshrn_n_u16(d, 8)), from));
+			}
+			memcpy(y + (size_t)(row + l) * y_stride, yo, width);
+		}
+		/* the chroma of each 2x2 of the pair's pixels (a last line alone: counted twice) */
+		static const int16_t ck[2][6] = { { -43, -85, 128, 128, -107, -21 }, { -38, -74, 112, 112, -94, -18 } };
+		const int16_t *q = ck[video_range];
+		for (uint32_t x = 0; x < width; x += 16) {
+			int16x8_t s[3];
+			uint8x8x2_t o;
+
+			for (int c = 0; c < 3; c++) {
+				s[c] = vreinterpretq_s16_u16(vrshrq_n_u16(vpadalq_u8(vpaddlq_u8(vld1q_u8(line[0][c] + x)), vld1q_u8(line[lines - 1][c] + x)), 2));
+			}
+			for (int c = 0; c < 2; c++) {
+				int16x8_t v = vmlaq_n_s16(vmlaq_n_s16(vmulq_n_s16(s[0], q[3 * c]), s[1], q[3 * c + 1]), s[2], q[3 * c + 2]);
+
+				o.val[c] = vqmovun_s16(vaddq_s16(vrshrq_n_s16(v, 8), vdupq_n_s16(128)));
+			}
+			vst2_u8(uvo + x, o);
+		}
+		memcpy(uv + (size_t)(row / 2) * uv_stride, uvo, width);
+	}
+	free(cols), free(store), free(rgb);
+	return true;
+}
+#endif
+/*== end of vectors ==*/
 void
 isp_render_nv12(const struct isp *isp, const struct darwin_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
     uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
@@ -1156,6 +1457,11 @@ isp_render_nv12(const struct isp *isp, const struct darwin_camera_frame *f, cons
 	if (width > 8192) {
 		return;
 	}
+#if defined(__aarch64__)
+	if (!isp_reference && render_nv12_neon(isp, f, raw, y, y_stride, uv, uv_stride, width, height, first_row, end_row, video_range)) {
+		return;
+	}
+#endif
 	if (!isp_reference && (render_nv12_nearest(isp, f, raw, y, y_stride, uv, uv_stride, width, height, first_row, end_row, video_range) ||
 	    render_nv12_bilinear(isp, f, raw, y, y_stride, uv, uv_stride, width, height, first_row, end_row, video_range))) {
 		return;

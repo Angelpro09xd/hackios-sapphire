@@ -48,7 +48,8 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
-#include "camera_isp.h"
+#include "camera_full.h"
+#include <notify.h>
 
 void darwin_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
@@ -67,6 +68,15 @@ darwin_camera_say(const char *format, ...)
 	}
 	line[n++] = '\n';
 	write(2, line, (size_t)n);
+	/* (to a file as well, where somebody has made one: launchd keeps the daemon's stderr for nobody) */
+	static int log = -2;
+
+	if (log == -2) {
+		log = open("/private/var/mobile/tmp/cam.log", O_WRONLY | O_APPEND);
+	}
+	if (log >= 0) {
+		write(log, line, (size_t)n);
+	}
 }
 #define say darwin_camera_say
 
@@ -337,7 +347,7 @@ struct fmt {
 	bool            sifr;
 	int             fes_width, fes_height, crop_width, crop_height;
 };
-#define FORMATS 3
+#define FORMATS 4
 
 /* ---- the formats ----------------------------------------------------------------------------------- */
 
@@ -487,12 +497,16 @@ static const struct camera {
 	 * Darwin 26/27: the identity is an iPhone 11 (iPhone12,1), so the formats are N104's, from
 	 * CMCapture.framework/N104/AVCaptureSession.plist: "Photo", "Video-FullSensor-FES-30" (1080p and 720p at
 	 * 30 and the High preset), "Video-60" (back) or "Video-30" (front: UHD). None of D22's would match.
+	 * The second is "Photo"'s companion, which the graph runs in between photographs (FESCompanionFormats): it is asked
+	 * for by the sizes alone, and found "Video-FullSensor-FES-30" when that was the only one: 4:3 photographs came out 16:9.
 	 */
 	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.25, 1.8, 1.4, 68.0,
-	  { { 4224, 3168, 60, true, 0, 0, 4032, 3024 }, { 4224, 3168, 30, true, 2304, 1728, 4224, 2376 },
-	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 } }, 0x0503, 2.0 },  /* N104's DefaultSensorIDs; the ultra-wide's 0.5x */
+	  { { 4224, 3168, 60, true, 0, 0, 4032, 3024 }, { 4224, 3168, 30, true, 2304, 1728, 4032, 3024 },
+	    { 4224, 3168, 30, true, 2304, 1728, 4224, 2376 },
+	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 } }, 0x0503, 1.0 },  /* N104's DefaultSensorIDs; (2.0 while Camera.app takes the phone for one with an ultra-wide: Arreglos says it has none) */
 	{ true, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.71, 2.2, 1.0, 70.0,
-	  { { 4032, 3024, 30, true, 0, 0, 4032, 3024 }, { 4032, 3024, 30, true, 2112, 1584, 4032, 2268 },
+	  { { 4032, 3024, 30, true, 0, 0, 4032, 3024 }, { 4032, 3024, 30, true, 2112, 1584, 4032, 3024 },
+	    { 4032, 3024, 30, true, 2112, 1584, 4032, 2268 },
 	    { 4032, 2272, 30, true, 0, 0, 4032, 2268 } }, 0x0514, 1.0 },
 #else
 	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.0, 1.8, 1.22, 65.0,
@@ -701,6 +715,40 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 	return 0;
 }
 
+/* whether Camera.app wants photographs of every pixel (its button: see full_ask()) */
+#define FULL_STATE "local.sapphire.camera.full"
+static bool
+full_wanted(void)
+{
+	static int token = -1;
+	uint64_t on = 0;
+
+	if (token < 0 && notify_register_check(FULL_STATE, &token) != NOTIFY_STATUS_OK) {
+		token = -1;
+		return false;
+	}
+	return notify_get_state(token, &on) == NOTIFY_STATUS_OK && on != 0;
+}
+
+/*
+ * The zoom the graph's units have the camera's whole picture at. The front one's: Camera.app starts it at 1.31 (an iPhone's selfie
+ * is the middle 7 MP of its 12), which is the whole sensor's where every pixel is wanted, on the screen as well.
+ */
+#define FRONT_START (4032.0 / 3088.0)
+static double
+base_of(const struct stream *s)
+{
+	return s->camera->front && s->zoom_asked >= 1.3f && full_wanted() ? FRONT_START : s->camera->base_zoom > 0 ? s->camera->base_zoom : 1;
+}
+
+static double
+zoom_of(const struct stream *s)
+{
+	const double zoom = s->zoom_asked / base_of(s);
+
+	return !(zoom >= 1.01) ? 1 : zoom > MAX_ZOOM ? MAX_ZOOM : zoom;
+}
+
 static void torch_set(struct stream *s, CFTypeRef value);
 
 static double
@@ -788,11 +836,8 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		}
 		/* (in the sensor's own terms: what the graph asked over the camera's base zoom, never less than the whole sensor;
 		 * NaN: 1, not a NaN crop) */
-		double base = s->camera->base_zoom > 0 ? s->camera->base_zoom : 1;
-
 		s->zoom_asked = (float)zoom;
-		zoom = zoom / base;
-		zoom = !(zoom >= 1) ? 1 : zoom > MAX_ZOOM ? MAX_ZOOM : zoom;
+		zoom = zoom_of(s);
 		if (fabs(zoom - s->zoom) >= 0.25 || (zoom == 1) != (s->zoom == 1)) {
 			say("stream: zoom %.2fx asked, %.2fx of the sensor", s->zoom_asked, zoom);
 		}
@@ -1122,7 +1167,7 @@ frame_metadata(const struct isp *isp, const struct darwin_camera_frame *f, const
 	 */
 	/* (in the units it asked in: the sensor's zoom times the camera's base, or what it asked when that was less) */
 	{
-		double base = st_of != NULL && st_of->camera->base_zoom > 0 ? st_of->camera->base_zoom : 1, asked = st_of != NULL ? st_of->zoom_asked : 0;
+		double base = st_of != NULL ? base_of(st_of) : 1, asked = st_of != NULL ? st_of->zoom_asked : 0;
 		double applied = isp->zoom * base;
 
 		md_put(m, MD_ZOOM, number_f(asked > 0 && asked < applied ? asked : applied));
@@ -1197,6 +1242,16 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		return false;
 	}
 
+	/*
+	 * A photograph is of the whole sensor, whatever the zoom: the graph crops it itself by the zoom it asked for. Cropped here
+	 * as well, one at 2x came out at 4x, and the front camera's, which start at 1.31x, narrower than their preview.
+	 */
+	struct isp whole = *isp;
+
+	if (strcmp(out->name, "StillImage") == 0) {
+		whole.zoom = 1;
+		isp = &whole;
+	}
 	struct render_job job = { isp, f, raw, pb, pf, width, height, 8, strcmp(out->name, "StillImage") == 0 && pf != PF_BGRA };
 	uint64_t began = mach_absolute_time();
 
@@ -1295,6 +1350,176 @@ struct still_job {
 	uint8_t *raw;
 	CFDictionaryRef metadata;
 };
+
+/*
+ * A photograph of every pixel (camera_full.c), where Camera.app has asked for them (the state of the notification below: its
+ * button): the kernel takes the whole frame as the photograph is asked for, the graph makes its own of the preview's frame
+ * meanwhile, and as its file is closed (inject_capture.c) ours takes its place, with its Exif.
+ */
+struct full_job {
+	struct full_job *next;
+	struct isp isp;
+	struct darwin_camera_frame preview, frame;
+	float zoom;
+	int device;             /* /dev/darwin-camera-still, the frame's bytes: -1 none */
+	bool taken;             /* (or not to be had) */
+	uint64_t since;
+};
+static struct full_job *full_jobs;
+static volatile int full_making;        /* one is being made: the preview at a third of its rate meanwhile */
+static volatile bool full_lens_moving; /* the focus is being looked for: a whole frame waits for it */
+static pthread_mutex_t full_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t full_there = PTHREAD_COND_INITIALIZER;
+
+static double
+seconds_since(uint64_t t)
+{
+	static mach_timebase_info_data_t tb;
+
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	return (double)(mach_absolute_time() - t) * tb.numer / tb.denom / 1e9;
+}
+
+static void
+full_free(struct full_job *j)
+{
+	if (j->device >= 0) {
+		close(j->device);
+	}
+	free(j);
+}
+
+static void *
+full_take(void *context)
+{
+	struct full_job *j = context;
+	struct darwin_camera_frame f;
+	int d = -1;
+
+	pthread_setname_np("darwin-camera-full");
+	pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+	/* (the focus found first, for two seconds at the most: the frame would be of the lens on its way) */
+	for (int i = 0; i < 200 && full_lens_moving && j->preview.sensor == 0; i++) {
+		usleep(10000);
+	}
+	/* (one at a time: another photograph's is still being made of its frame) */
+	for (int i = 0; i < 100 && (d = open("/dev/darwin-camera-still", O_RDONLY)) < 0 && errno == EBUSY; i++) {
+		usleep(100000);
+	}
+	if (d >= 0 && (pread(d, &f, sizeof(f), 0) != (ssize_t)sizeof(f) || !isp_frame_readable(&f))) {
+		say("no whole frame (%s)", strerror(errno));
+		close(d);
+		d = -1;
+	}
+	say("a whole frame %s after %.2f s", d >= 0 ? "taken" : "NOT taken", seconds_since(j->since));
+	pthread_mutex_lock(&full_lock);
+	j->frame = f;
+	j->device = d;
+	j->taken = true;
+	pthread_cond_broadcast(&full_there);
+	pthread_mutex_unlock(&full_lock);
+	return NULL;
+}
+
+/* a photograph is asked for: its whole frame as well, if they are wanted */
+static void
+full_ask(const struct stream *s, const struct isp *isp, const struct darwin_camera_frame *f)
+{
+	pthread_t t;
+
+	/* (the photo formats only: a film would stand still for a second) */
+	if (!full_wanted() || s->format_index > 1 || f->sensor > 1) {
+		return;
+	}
+	struct full_job *j = calloc(1, sizeof(*j)), **at;
+
+	if (j == NULL) {
+		return;
+	}
+	j->isp = *isp;
+	j->preview = *f;
+	j->zoom = s->zoom;
+	j->device = -1;
+	j->since = mach_absolute_time();
+	pthread_mutex_lock(&full_lock);
+	for (at = &full_jobs; *at != NULL; at = &(*at)->next) {
+	}
+	*at = j;
+	pthread_mutex_unlock(&full_lock);
+	if (pthread_create(&t, NULL, full_take, j) == 0) {
+		pthread_detach(t);
+	} else {
+		pthread_mutex_lock(&full_lock);
+		j->taken = true;
+		pthread_mutex_unlock(&full_lock);
+	}
+}
+
+static bool
+full_read(void *context, uint64_t at, uint8_t *to, size_t n)
+{
+	const struct full_job *j = context;
+
+	while (n > 0) {
+		ssize_t got = pread(j->device, to, n, (off_t)(at + j->frame.header_bytes));
+
+		if (got <= 0) {
+			return false;
+		}
+		at += (uint64_t)got;
+		to += got;
+		n -= (size_t)got;
+	}
+	return true;
+}
+
+/* the file for the photograph LIKE is of (malloc()'s), NULL: that one stays */
+uint8_t *
+darwin_camera_full(const uint8_t *like, size_t like_bytes, size_t *bytes)
+{
+	struct full_job *j;
+	uint8_t *made = NULL;
+	uint32_t w = 0, h = 0;
+
+	pthread_mutex_lock(&full_lock);
+	/* (one whose photograph never came to its end) */
+	while ((j = full_jobs) != NULL && j->taken && seconds_since(j->since) > 20) {
+		full_jobs = j->next;
+		full_free(j);
+	}
+	if (j == NULL) {
+		pthread_mutex_unlock(&full_lock);
+		return NULL;
+	}
+	while (!j->taken) {
+		pthread_cond_wait(&full_there, &full_lock);
+	}
+	full_jobs = j->next;
+	pthread_mutex_unlock(&full_lock);
+	if (j->device >= 0) {
+		const struct darwin_camera_frame *p = &j->preview, *f = &j->frame;
+		const double had = (double)p->exposure_lines * p->line_ns * p->gain, has = (double)f->exposure_lines * f->line_ns * f->gain;
+		const bool front = f->sensor == 1;
+		uint64_t began = mach_absolute_time();
+
+		full_making = 1;
+		/* (a pixel of the whole frame has a quarter of the light of the preview's, both sensors') */
+		j->isp.digital = (float)(j->isp.digital * 4 * had / (has > 0 ? has : 1));
+		struct full_picture q = { .frame = *f, .read = full_read, .context = j, .isp = &j->isp, .quad = front, .turned = f->upside_down,
+			.zoom = j->zoom, .noise_a = front ? 0.148f : 0.002f, .noise_b = front ? 0.054f : 0.00105f, .denoise = 3, .sharp = 1.25f,
+			.quality = 90, .threads = 7 };
+
+		made = full_jpeg(&q, like, like_bytes, bytes, &w, &h);
+		full_making = 0;
+		say("the photograph of every pixel: %ux%u, %zu bytes, in %.2f s (%.2f since the shutter; gain %.1f, digital %.2f, zoom %.2f)%s", w, h,
+		    made != NULL ? *bytes : 0, seconds_since(began), seconds_since(j->since), (double)f->gain / f->gain_unity, j->isp.digital,
+		    j->zoom, made != NULL ? "" : ": NOT made");
+	}
+	full_free(j);
+	return made;
+}
 
 static void
 still_work(void *context)
@@ -1417,6 +1642,8 @@ struct af {
 	float           sharpness, level;       /* in focus: the middle's, to watch */
 	float           last_sharpness, last_level;
 	unsigned        unlike, steady, steps;
+	float           from;           /* the sharpness the climb began at */
+	bool            swept;          /* the whole travel has been looked at for this focus */
 	bool            now;            /* asked for: no waiting for the picture to keep still */
 	bool            sweep;          /* ... and the whole travel measured */
 	float           sum_sharpness, sum_level;
@@ -1505,12 +1732,15 @@ af_frame(int device, struct af *af, const struct darwin_camera_frame *f, const u
 		}
 		af->last_sharpness = sharpness;
 		af->last_level = level;
-		if (af->steady < 10 && !af->now) {
+		if (af->steady < 10 && !af->now && ++af->unlike < 60) {      /* (a hand is never still: long enough waited) */
 			return;
 		}
+		af->unlike = 0;
 		af->now = false;
 		if (af->sweep) {
 			af->sweep = false;
+			af->swept = true;
+			af->from = 0;
 			af->state = AF_SWEEP;
 			af->best_sharpness = -1;
 			af->worse = 0;
@@ -1519,6 +1749,7 @@ af_frame(int device, struct af *af, const struct darwin_camera_frame *f, const u
 			af_go(device, af, af->way > 0 ? AF_NEAR : AF_FAR);     /* (walked there a step at a time) */
 			return;
 		}
+		af->from = sharpness;
 		af->state = AF_CLIMB;
 		af->best = af->start = af->at;
 		af->best_sharpness = sharpness;
@@ -1587,6 +1818,14 @@ af_frame(int device, struct af *af, const struct darwin_camera_frame *f, const u
 		af_go(device, af, af->best);
 		return;
 	case AF_SETTLE:
+		if (!af->swept && sharpness < af->from * 1.3f) {
+			/* (hardly sharper than it was: the climb was on the flat, far from the focus) */
+			af->swept = true;
+			af->state = AF_STEADY;
+			af->now = af->sweep = true;
+			return;
+		}
+		af->swept = false;
 		af->state = AF_WATCH;
 		af->sharpness = sharpness;
 		af->level = level;
@@ -1630,6 +1869,122 @@ same_shape(const struct darwin_camera_frame *f, const struct darwin_camera_frame
  */
 static bool kernel_fault;
 
+/*
+ * The frames are read on a thread of their own, into three buffers in turn: a read copies a whole frame out of the
+ * kernel (15 MB from the main camera, 26 ms on an SM6225), and one after the other with the picture made of the frame before
+ * it the preview had 13 frames a second. A frame no picture was begun of when the next one comes is let go.
+ */
+struct pump {
+	int             device;
+	size_t          bytes;
+	uint8_t         *filling, *ready, *spare;
+	ssize_t         ready_n;
+	int             ready_errno;
+	bool            have, stop;
+	uint64_t        busy, frames, dropped;
+	pthread_mutex_t lock;
+	pthread_cond_t  there;
+	pthread_t       thread;
+};
+
+static void *
+pump_main(void *context)
+{
+	struct pump *p = context;
+
+	pthread_setname_np("darwin-camera-read");
+	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+	for (;;) {
+		uint64_t t0 = mach_absolute_time();
+		ssize_t n = read(p->device, p->filling, p->bytes);
+		int e = errno;
+
+		pthread_mutex_lock(&p->lock);
+		if (p->stop) {
+			pthread_mutex_unlock(&p->lock);
+			return NULL;
+		}
+		uint8_t *b = p->ready;
+
+		p->busy += mach_absolute_time() - t0;
+		p->frames++;
+		p->dropped += p->have;
+		p->ready = p->filling;
+		p->filling = b;
+		p->ready_n = n;
+		p->ready_errno = e;
+		p->have = true;
+		pthread_cond_signal(&p->there);
+		pthread_mutex_unlock(&p->lock);
+		if (n < 0) {
+			usleep(2000);
+		}
+	}
+}
+
+static struct pump *
+pump_start(int device, size_t bytes)
+{
+	struct pump *p = calloc(1, sizeof(*p));
+
+	if (p == NULL) {
+		return NULL;
+	}
+	p->device = device;
+	p->bytes = bytes;
+	/* (a little more than the frame: the vectors load whole words at its end) */
+	p->filling = malloc(bytes + 64);
+	p->ready = malloc(bytes + 64);
+	p->spare = malloc(bytes + 64);
+	pthread_mutex_init(&p->lock, NULL);
+	pthread_cond_init(&p->there, NULL);
+	if (p->filling == NULL || p->ready == NULL || p->spare == NULL || pthread_create(&p->thread, NULL, pump_main, p) != 0) {
+		free(p->filling), free(p->ready), free(p->spare), free(p);
+		return NULL;
+	}
+	return p;
+}
+
+/* the newest frame, waited for: read()'s answer, and its buffer, good until the next call */
+static ssize_t
+pump_next(struct pump *p, uint8_t **buffer)
+{
+	ssize_t n;
+	int e;
+
+	pthread_mutex_lock(&p->lock);
+	while (!p->have) {
+		pthread_cond_wait(&p->there, &p->lock);
+	}
+	uint8_t *b = p->ready;
+
+	p->ready = p->spare;
+	p->spare = b;
+	p->have = false;
+	n = p->ready_n;
+	e = p->ready_errno;
+	pthread_mutex_unlock(&p->lock);
+	*buffer = b;
+	errno = e;
+	return n;
+}
+
+static void
+pump_end(struct pump *p)
+{
+	struct darwin_camera_command c = { .command = DARWIN_CAMERA_WAKE };
+
+	if (p == NULL) {
+		return;
+	}
+	pthread_mutex_lock(&p->lock);
+	p->stop = true;
+	pthread_mutex_unlock(&p->lock);
+	(void)write(p->device, &c, sizeof(c));  /* (a read that waits for a frame comes back) */
+	pthread_join(p->thread, NULL);
+	free(p->filling), free(p->ready), free(p->spare), free(p);
+}
+
 static void *
 worker(void *context)
 {
@@ -1639,11 +1994,12 @@ worker(void *context)
 	struct isp isp;
 	struct isp_stats st;
 	uint8_t *buffer = NULL;
+	struct pump *pump = NULL;
 	size_t bytes = 0;
 	uint32_t tuned_for = ~0u;
 	bool switched = false;
 	float lux = -1, cct = -1;
-	struct af af = { 0 };
+	struct af af = { .sweep = true };        /* (the first focus from end to end: far from it the climb finds no slope) */
 	int device = open(DARWIN_CAMERA_DEVICE, O_RDWR), failures = 0;
 
 	pthread_setname_np("darwin-camera");
@@ -1710,7 +2066,8 @@ worker(void *context)
 				continue;
 			}
 			bytes = head.header_bytes + isp_frame_bytes(&head);
-			buffer = malloc(bytes);
+			pump = pump_start(device, bytes);
+			buffer = pump != NULL ? pump->ready : NULL;
 			if (buffer == NULL) {
 				say("no memory for a frame of %zu bytes", bytes);
 				break;
@@ -1719,7 +2076,7 @@ worker(void *context)
 			continue;
 		}
 		uint64_t r0 = mach_absolute_time();
-		n = read(device, buffer, bytes);
+		n = pump_next(pump, &buffer);
 		uint64_t r1 = mach_absolute_time();
 
 		const struct darwin_camera_frame *f = (const void *)buffer;
@@ -1732,7 +2089,8 @@ worker(void *context)
 		 */
 		if (n >= (ssize_t)sizeof(head) && !same_shape(f, &head)) {
 			say("the kernel's frames changed shape (%ux%u, camera %u): sized again", f->width, f->height, f->sensor);
-			free(buffer);
+			pump_end(pump);
+			pump = NULL;
 			buffer = NULL;
 			continue;
 		}
@@ -1766,6 +2124,9 @@ worker(void *context)
 		lux = lux < 0 ? lux_index(&isp, f) : lux * 0.9f + lux_index(&isp, f) * 0.1f;
 		cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
 		isp_tune(&isp, lux, cct);
+		if (s->camera->front && s->zoom_asked > 0) {
+			s->zoom = (float)zoom_of(s);            /* (the button may have been pressed since) */
+		}
 		isp.zoom = s->zoom;
 		isp.turned = f->upside_down;
 		if (isp_ae(&isp, f, &st, &c)) {
@@ -1781,6 +2142,7 @@ worker(void *context)
 		uint64_t a0 = mach_absolute_time();
 		t_stats += a0 - r1;
 		af_frame(device, &af, f, raw, s->af_window, s->af_locked);
+		full_lens_moving = f->sensor == 0 && af.state != AF_WATCH && !s->af_locked;
 		t_af += mach_absolute_time() - a0;
 		s->frames++;
 
@@ -1803,7 +2165,7 @@ worker(void *context)
 		}
 		pthread_mutex_lock(&s->lock);
 		uint64_t d_first = mach_absolute_time();
-		for (int i = 0; s->graph_running && i < OUTPUTS; i++) {
+		for (int i = full_making && s->frames % 3 != 0 && s->stills_wanted == 0 ? OUTPUTS : 0; s->graph_running && i < OUTPUTS; i++) {
 			struct output *out = &s->out[i];
 
 			/*
@@ -1820,6 +2182,9 @@ worker(void *context)
 				continue;
 			}
 			uint64_t d0 = mach_absolute_time();
+			if (still) {
+				full_ask(s, &isp, f);
+			}
 			if (still && still_queue(s, out, &isp, f, raw, metadata)) {
 				say("a photograph queued");
 			} else if (still) {
@@ -1867,6 +2232,13 @@ worker(void *context)
 			    output_names[0], n_out[0] ? t_out[0] * k * 60 / n_out[0] : 0.0, (unsigned long long)n_out[0], output_names[1],
 			    n_out[1] ? t_out[1] * k * 60 / n_out[1] : 0.0, (unsigned long long)n_out[1], output_names[2],
 			    n_out[2] ? t_out[2] * k * 60 / n_out[2] : 0.0, (unsigned long long)n_out[2]);
+			if (pump != NULL) {
+				pthread_mutex_lock(&pump->lock);
+				say("reading: %.1f ms a frame, %llu read, %llu let go", pump->frames ? (double)pump->busy * k * 60 / pump->frames : 0.0,
+				    (unsigned long long)pump->frames, (unsigned long long)pump->dropped);
+				pump->busy = pump->frames = pump->dropped = 0;
+				pthread_mutex_unlock(&pump->lock);
+			}
 			window_frames = 0;
 			window_start = mark;
 			render_wall = render_busy = render_cpu_ns = 0;
@@ -1879,7 +2251,7 @@ worker(void *context)
 			    (double)f->gain / f->gain_unity, isp.digital, st.mean[1], isp.wb[0], isp.wb[2], lux, cct);
 		}
 	}
-	free(buffer);
+	pump_end(pump);
 	pthread_mutex_lock(&s->lock);
 	s->reading = false;
 	pthread_mutex_unlock(&s->lock);

@@ -48,7 +48,7 @@ if [ -x "$DARWIN_LD" ]; then
 else
 	echo "no ld64 at $DARWIN_LD (theos' toolchain, or DARWIN_LD=FILE): ours are linked by ld64.lld, as arm64" >&2
 	# (+pauth: for the assembler, the PAC instructions some of ours write by hand, which pacstrip then rewrites)
-	DYN="xnu-clang -arch arm64 -Xclang -target-feature -Xclang +pauth -isysroot $SDK -I$IOS_REPO/bsd/sys -O1 -mios-version-min=16.0 -Wl,-fixup_chains"
+	DYN="xnu-clang -arch arm64 -Xclang -target-feature -Xclang +pauth -isysroot $SDK -I$IOS_REPO/bsd/sys -O1 -mios-version-min=16.0 -Wl,-fixup_chains -Wl,-adhoc_codesign"
 	DARWIN_LLD=1
 fi
 export IOS OBJ BOARD LDID US SDK

@@ -38,7 +38,9 @@
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
+#include <IOSurface/IOSurfaceRef.h>
 #include <dlfcn.h>
+#include <stdlib.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <objc/message.h>
@@ -75,6 +77,15 @@ say(const char *format, ...)
 	}
 	if (n > 0) {
 		write(2, line, (size_t)n);
+		/* (to a file as well, where somebody has made one: launchd keeps the daemon's stderr for nobody) */
+		static int log = -2;
+
+		if (log == -2) {
+			log = open("/private/var/mobile/tmp/cam.log", O_WRONLY | O_APPEND);
+		}
+		if (log >= 0) {
+			write(log, line, (size_t)n);
+		}
 	}
 }
 
@@ -526,6 +537,98 @@ replace_class_method(const char *class_name, const char *selector, const char *t
 	return true;
 }
 
+/*
+ * The photograph's file as the encoder closes it: ours of every pixel in its place where there is one (camera_device.c,
+ * darwin_camera_full()). The size goes with it: it is asked apart, before or after.
+ */
+extern uint8_t *darwin_camera_full(const uint8_t *like, size_t like_bytes, size_t *bytes);
+extern bool full_jpeg_size(const uint8_t *p, size_t n, uint32_t *w, uint32_t *h);
+typedef IOSurfaceRef (*close_fn)(id, SEL, int);
+typedef void (*sizes_fn)(id, SEL, int, size_t *, size_t *, size_t *);
+static close_fn original_close;
+static sizes_fn original_sizes;
+static size_t full_bytes;               /* of the last one closed: 0 iOS's own */
+
+static IOSurfaceRef
+close_container(id self, SEL selector, int scheme)
+{
+	IOSurfaceRef was = original_close(self, selector, scheme), made = NULL;
+	uint32_t w = 0, h = 0;
+	size_t n = 0;
+
+	full_bytes = 0;
+	if (was == NULL || IOSurfaceLock(was, kIOSurfaceLockReadOnly, NULL) != 0) {
+		return was;
+	}
+	const uint8_t *p = IOSurfaceGetBaseAddress(was);
+	const size_t all = IOSurfaceGetAllocSize(was);
+
+	if (p != NULL && full_jpeg_size(p, all, &w, &h) && w >= 2000) {
+		uint8_t *file = darwin_camera_full(p, all, &n);
+
+		if (file != NULL) {
+			/* (one row of so many bytes is refused past some width: rows of 16 KB, one after another) */
+			const int across = 16384, down = (int)((n + 16383) / 16384), one = 1;
+			const size_t room = (size_t)across * down;
+			CFMutableDictionaryRef d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+			const struct { CFStringRef key; long value; } with[] = { { kIOSurfaceWidth, across }, { kIOSurfaceHeight, down },
+				{ kIOSurfaceBytesPerElement, one }, { kIOSurfaceBytesPerRow, across }, { kIOSurfaceAllocSize, (long)room } };
+
+			for (unsigned i = 0; i < sizeof(with) / sizeof(with[0]); i++) {
+				CFNumberRef v = CFNumberCreate(NULL, kCFNumberLongType, &with[i].value);
+
+				CFDictionarySetValue(d, with[i].key, v);
+				CFRelease(v);
+			}
+			say("darwin: cameracaptured: iOS's file: a surface %zux%zu, %zu a row, %zu bytes\n", IOSurfaceGetWidth(was),
+			    IOSurfaceGetHeight(was), IOSurfaceGetBytesPerRow(was), all);
+			made = IOSurfaceCreate(d);
+			if (made != NULL && IOSurfaceLock(made, 0, NULL) == 0) {
+				memcpy(IOSurfaceGetBaseAddress(made), file, n);
+				IOSurfaceUnlock(made, 0, NULL);
+			}
+			say("darwin: cameracaptured: a photograph's file of %zu bytes %s\n", n, made != NULL ? "in the place of iOS's" : "has no surface");
+			CFRelease(d);
+			free(file);
+		}
+	}
+	IOSurfaceUnlock(was, kIOSurfaceLockReadOnly, NULL);
+	if (made == NULL) {
+		return was;
+	}
+	CFRelease(was);
+	full_bytes = n;
+	return made;
+}
+
+static void
+asset_sizes(id self, SEL selector, int scheme, size_t *container, size_t *thumbnail, size_t *others)
+{
+	original_sizes(self, selector, scheme, container, thumbnail, others);
+	say("darwin: cameracaptured: a photograph's sizes asked: %zu, ours %zu\n", container != NULL ? *container : 0, full_bytes);
+	if (container != NULL && full_bytes != 0) {
+		*container = full_bytes;
+	}
+}
+
+/*
+ * A frame given up on its way to the screen while the camera changes modes (Portrait to Photo, 28.12): the preview's sink tells its
+ * image queue, which was no longer there, and CAImageQueueConsumeUnconsumedInRange() read through NULL: cameracaptured gone, and the
+ * photograph being taken with it. With no queue there is nothing to tell.
+ */
+typedef void (*dropped_fn)(id, SEL, id, id);
+static dropped_fn original_dropped;
+static Ivar sink_queue;
+
+static void
+dropped_sample(id self, SEL selector, id sample, id input)
+{
+	if (sink_queue != NULL && *(void **)((char *)(void *)self + ivar_getOffset(sink_queue)) == NULL) {
+		return;
+	}
+	original_dropped(self, selector, sample, input);
+}
+
 static void
 camera_init(void)
 {
@@ -565,6 +668,21 @@ camera_init(void)
 	}
 	replace_class_method("BWCoreImageFilterRenderer", "prewarmPortraitFilterVersion:semanticStyleFilters:", "v@:IB",
 	    (IMP)no_prewarm, NULL);
+	if (replace("BWPhotoEncoderController", "_getAssetsSizeForEncodingScheme:containerSizeOut:thumbnailSizeOut:auxiliaryImagesSizeOut:",
+	    "v@:i^Q^Q^Q", (IMP)asset_sizes, &was)) {
+		original_sizes = (sizes_fn)was;
+		if (replace("BWPhotoEncoderController", "_closeContainerAndCopySurfaceForEncodingScheme:", "^{}@:i", (IMP)close_container, &was)) {
+			original_close = (close_fn)was;
+		}
+	}
+	{
+		Class sink = objc_getClass("BWImageQueueSinkNode");
+
+		sink_queue = sink ? class_getInstanceVariable(sink, "_imageQueue") : NULL;
+		if (sink_queue != NULL && replace("BWImageQueueSinkNode", "handleDroppedSample:forInput:", "v@:@@", (IMP)dropped_sample, &was)) {
+			original_dropped = (dropped_fn)was;
+		}
+	}
 	preview_path();
 	register_hevc_encoder();
 	say("darwin: cameracaptured: the camera is the kernel's (/dev/darwin-camera)\n");
@@ -642,11 +760,11 @@ set_crop_mode(id self, SEL sel, int mode)
 		int degrees = stitcher_rotation >= 0 ? stitcher_rotation : 90;
 
 		/*
-		 * The stitcher mirrors the camera's landscape buffer and then turns it, the Preview Scaler mirrors what it has
-		 * turned: across a quarter turn the one's "vertically" (the front camera's: 270 degrees, vertically) is the
-		 * other's "horizontally". Handed over as it was, it stood the front camera's preview on its head.
+		 * As the graph gives them (the front camera's: 270 degrees, vertically). That is for a sensor the way round the
+		 * iPhone has it: the kernel says where a board's is the other way (upside_down), and its pictures are turned here.
+		 * (Turned in the preview alone, as it was, every photograph and film of the front camera was kept on its head.)
 		 */
-		const BOOL quarter = degrees % 180 != 0, across = stitcher_flips[quarter ? 1 : 0], down = stitcher_flips[quarter ? 0 : 1];
+		const BOOL across = stitcher_flips[0], down = stitcher_flips[1];
 
 		if (class_respondsToSelector(object_getClass(self), rotate)) {
 			((void (*)(id, SEL, int))objc_msgSend)(self, rotate, degrees);

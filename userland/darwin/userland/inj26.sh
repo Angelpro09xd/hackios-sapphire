@@ -97,9 +97,9 @@ $DYN -dynamiclib -install_name /darwin/lib/libdarwin-backlight.dylib -framework 
 # the flashlight and the camera in cameracaptured, iOS 27's camera daemon: the kernel's /dev/darwin-torch and
 # /dev/darwin-camera (userland/components/camera/src/inject_capture.c; the capture device and its picture processor are 16.5's,
 # userland/components/camera/src/camera_device.c and camera_isp.c, with the iPhone 11's formats: DARWIN_IOS27)
-$DYN -O2 -DDARWIN_IOS27 -dynamiclib -install_name /darwin/lib/libdarwin-capture.dylib -framework CoreFoundation \
+$DYN -O3 -fno-math-errno -DDARWIN_IOS27 -dynamiclib -install_name /darwin/lib/libdarwin-capture.dylib -framework CoreFoundation \
 	-framework CoreMedia -framework CoreVideo -framework IOSurface -lobjc -o "$O/libdarwin-capture.dylib" \
-	"$RN/../../userland/components/camera/src/inject_capture.c" "$RN/../../userland/components/camera/src/camera_device.c" "$RN/../../userland/components/camera/src/camera_isp.c"
+	"$RN/../../userland/components/camera/src/inject_capture.c" "$RN/../../userland/components/camera/src/camera_device.c" "$RN/../../userland/components/camera/src/camera_isp.c" "$RN/../../userland/components/camera/src/camera_full.c"
 # locationd's Mescal signer given up before it waits on fairplayd for good (userland/components/location/inject_locationd.c)
 $DYN -dynamiclib -install_name /darwin/lib/liblocationd-silo.dylib -lobjc -o "$O/liblocationd-silo.dylib" "$RN/../../userland/components/location/inject_locationd.c"
 # the brightness slider and Auto-Brightness to the kernel's hw.backlight (any device: userland/components/brightness/inject_brightness.c)

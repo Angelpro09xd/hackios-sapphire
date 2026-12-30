@@ -42,6 +42,7 @@
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <objc/runtime.h>
+#include <os/log.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -77,6 +78,7 @@ say(const char *format, ...)
 	if (n <= 0) {
 		return;
 	}
+	os_log(OS_LOG_DEFAULT, "%{public}s", line);     /* (darwin/bin/oslog shows it) */
 	fd = open("/dev/console", O_WRONLY | O_NOCTTY);
 	if (fd >= 0) {
 		(void)write(fd, line, (size_t)(n < (int)sizeof(line) ? n : (int)sizeof(line) - 1));
@@ -112,6 +114,50 @@ bundle_identifier(char *out, size_t size)
 	return identifier != NULL && CFStringGetCString(identifier, out, (CFIndex)size, kCFStringEncodingUTF8);
 }
 
+/*
+ * Is the framework of this identifier loaded? By its name, the identifier's last word, among the images there are, and its
+ * own Info.plist for whether it is that one. CFBundleGetBundleWithIdentifier() answers the same, but for one it does not
+ * know yet it reads the Info.plist of every framework loaded first: some hundreds, 5 s of SpringBoard's start.
+ */
+static bool
+loaded_framework_is(const char *identifier)
+{
+	const char *word = strrchr(identifier, '.');
+	char want[256], path[1024], found[256];
+
+	word = word != NULL ? word + 1 : identifier;
+	if (*word == '\0' || snprintf(want, sizeof(want), "/%s.framework/", word) >= (int)sizeof(want)) {
+		return false;
+	}
+	for (uint32_t i = 0, n = _dyld_image_count(); i < n; i++) {
+		const char *image = _dyld_get_image_name(i);
+		const char *at = image != NULL ? strcasestr(image, want) : NULL;
+		CFBundleRef bundle;
+		CFStringRef its;
+		CFURLRef url;
+		bool same = false;
+
+		if (at == NULL || strchr(at + strlen(want), '/') != NULL || (size_t)(at - image) + strlen(want) >= sizeof(path)) {
+			continue;               /* (not it, or something inside it) */
+		}
+		snprintf(path, sizeof(path), "%.*s", (int)(at - image + strlen(want)), image);
+		url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), true);
+		bundle = url != NULL ? CFBundleCreate(NULL, url) : NULL;
+		its = bundle != NULL ? CFBundleGetIdentifier(bundle) : NULL;
+		same = its != NULL && CFStringGetCString(its, found, sizeof(found), kCFStringEncodingUTF8) && strcmp(found, identifier) == 0;
+		if (bundle != NULL) {
+			CFRelease(bundle);
+		}
+		if (url != NULL) {
+			CFRelease(url);
+		}
+		if (same) {
+			return true;
+		}
+	}
+	return false;
+}
+
 /* Is one of the bundles the array names loaded in this process (as Substrate and ElleKit look: any bundle, not the main one only)? */
 static bool
 array_has_loaded_bundle(CFArrayRef array, const char *main_identifier)
@@ -129,7 +175,11 @@ array_has_loaded_bundle(CFArrayRef array, const char *main_identifier)
 		    strcmp(text, main_identifier) == 0) {
 			return true;
 		}
-		if (CFBundleGetBundleWithIdentifier(string) != NULL) {
+		/* (a framework of the shared cache has no bundle this early in a program on iOS 27: UIKit's by its class) */
+		if (CFStringCompare(string, CFSTR("com.apple.UIKit"), 0) == kCFCompareEqualTo && objc_getClass("UIApplication") != NULL) {
+			return true;
+		}
+		if (CFStringGetCString(string, text, sizeof(text), kCFStringEncodingUTF8) && loaded_framework_is(text)) {
 			return true;            /* (com.apple.UIKit and the like: the frameworks the program has loaded) */
 		}
 	}

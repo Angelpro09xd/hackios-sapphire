@@ -188,7 +188,17 @@ static signed char
 set_property(int which, id self, SEL selector, id value, id key)
 {
 	trace_key("set", which, (CFTypeRef)key, (CFTypeRef)value);
-	to_kernel((CFTypeRef)key, (CFTypeRef)value);
+	/*
+	 * (backboardd's own BrightnessSystem, which knows of no panel, puts 0 in as it starts: a dark display at every boot. What a
+	 * person sets comes through a client, in the client's process.)
+	 */
+	double given;
+	CFTypeRef level = value != NULL && CFGetTypeID((CFTypeRef)value) == CFDictionaryGetTypeID() ?
+	    CFDictionaryGetValue((CFDictionaryRef)value, CFSTR("Brightness")) : (CFTypeRef)value;
+
+	if (!(which == SERVER && key_is((CFTypeRef)key, CFSTR("DisplayBrightness")) && number_of(level, &given) && given <= 0.001)) {
+		to_kernel((CFTypeRef)key, (CFTypeRef)value);
+	}
 	return original_set[which](self, selector, value, key);
 }
 
