@@ -46,6 +46,13 @@ int ufshc_set_write_window(uint8_t lun, uint64_t first, uint64_t end);
 int ufshc_add_write_window(uint8_t lun, uint64_t first, uint64_t end);
 bool ufshc_can_write(void);
 int ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len);
+/* COUNT blocks of 4096 bytes, each with a place of its own (all different, in rising order), many commands at once: their
+ * order on the medium is nobody's, until a flush */
+struct ufshc_block {
+	uint64_t       block;
+	const uint8_t *data;
+};
+int ufshc_write_blocks(uint8_t lun, uint64_t base, const struct ufshc_block *v, uint32_t count);
 int ufshc_flush(uint8_t lun);
 void ufshc_report(const char *when);
 

@@ -52,6 +52,7 @@ rw_free(struct apfs_rwmount *rm)
 	}
 	lck_rw_destroy(&rm->rm_lock, &apfs_rw_grp);
 	lck_mtx_destroy(&rm->rm_nlock, &apfs_rw_grp);
+	lck_mtx_gate_destroy(&rm->rm_cmtx, &rm->rm_commit_gate);
 	lck_mtx_destroy(&rm->rm_cmtx, &apfs_rw_grp);
 	lck_mtx_destroy(&rm->rm_clock, &apfs_rw_grp);
 	lck_mtx_destroy(&rm->rm_wake, &apfs_rw_grp);
@@ -221,6 +222,8 @@ rw_grow(struct apfs_rwmount *rm, const char *path, vfs_context_t ctx)
 	}
 }
 
+static uint32_t apfs_rw_io_max = 1024;          /* (KB; boot-arg apfs_io_kb, 0: as it was) */
+
 /*
  * DEVVP mounted read-write: locate container CONTAINER (0 up), open VOLUME (-1: first valid unsealed
  * volume in the container), and purge any orphans left by an unclean shutdown. When owns_devvp is true,
@@ -260,6 +263,7 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, uint32_t container, i
 	lck_rw_init(&rm->rm_lock, &apfs_rw_grp, LCK_ATTR_NULL);
 	lck_mtx_init(&rm->rm_nlock, &apfs_rw_grp, LCK_ATTR_NULL);
 	lck_mtx_init(&rm->rm_cmtx, &apfs_rw_grp, LCK_ATTR_NULL);
+	lck_mtx_gate_init(&rm->rm_cmtx, &rm->rm_commit_gate);
 	lck_mtx_init(&rm->rm_clock, &apfs_rw_grp, LCK_ATTR_NULL);
 	lck_mtx_init(&rm->rm_wake, &apfs_rw_grp, LCK_ATTR_NULL);
 	lck_spin_init(&rm->rm_map_spin, &apfs_rw_grp, LCK_ATTR_NULL);
@@ -273,6 +277,21 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, uint32_t container, i
 	rm->rm_dev.read_data = rw_dev_read;
 	rm->rm_dev.write = rw_dev_write;
 	rm->rm_dev.flush = rw_dev_flush;
+	rm->rm_dev.write_blocks = rw_dev_write_blocks;
+	/*
+	 * This mount does not come by the way that asks the device its limits (vfs_init_io_attributes), and what is left is
+	 * MAXPHYS: 64 KB a request, one after another. The driver splits a larger one into commands that go at once.
+	 */
+	(void)PE_parse_boot_argn("apfs_io_kb", &apfs_rw_io_max, sizeof(apfs_rw_io_max));
+	if (apfs_rw_io_max >= 64 && apfs_rw_io_max <= 4096) {
+		struct vfsioattr io;
+
+		vfs_ioattr(mp, &io);
+		io.io_maxreadcnt = io.io_maxwritecnt = apfs_rw_io_max << 10;
+		io.io_segreadcnt = io.io_segwritecnt = (uint16_t)((apfs_rw_io_max << 10) / PAGE_SIZE);
+		io.io_maxsegreadsize = io.io_maxsegwritesize = apfs_rw_io_max << 10;
+		vfs_setioattr(mp, &io);
+	}
 
 	/* Locate container N (sequential back-to-back APFS containers, as on Darwin+Cryptex partitions). */
 	sb = kalloc_data(4096, Z_WAITOK);

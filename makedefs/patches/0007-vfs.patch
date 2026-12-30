@@ -238,7 +238,7 @@ diff --git a/bsd/dev/memdev.c b/bsd/dev/memdev.c
 diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
 --- a/bsd/miscfs/bindfs/bind_vfsops.c
 +++ b/bsd/miscfs/bindfs/bind_vfsops.c
-@@ -136,8 +136,12 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
+@@ -136,8 +136,13 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
  		return ENOTSUP;
  	}
  
@@ -249,10 +249,30 @@ diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
 +	 * its choice of launchd jobs and the like onto the read-only Darwin root volume before it
 +	 * hands over to launchd (userland/src/init.c, root_apfs=)
 +	 */
-+	if (!IOCurrentTaskHasEntitlement(BINDFS_ENTITLEMENT) && proc_getpid(current_proc()) != 1) {
++	if (!IOCurrentTaskHasEntitlement(BINDFS_ENTITLEMENT) && proc_getpid(current_proc()) != 1 &&
++	    !vfs_context_issuser(vfs_context_current())) {     /* (and root: /darwin/bin/superponer) */
  		return EPERM;
  	}
  
+diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
+--- a/bsd/miscfs/bindfs/bind_vnops.c
++++ b/bsd/miscfs/bindfs/bind_vnops.c
+@@ -194,8 +194,13 @@ bind_lookup(struct vnop_lookup_args * ap)
+ 	BINDFSDEBUG("%s parent: %p component: %.*s\n", __FUNCTION__, ap->a_dvp, cnp->cn_namelen, cnp->cn_nameptr);
+ 
+ 	mp = vnode_mount(dvp);
+-	/* rename and delete are not allowed. this is a read only file system */
+-	if (cnp->cn_nameiop == DELETE || cnp->cn_nameiop == RENAME || cnp->cn_nameiop == CREATE) {
++	/*
++	 * rename and delete are not allowed. this is a read only file system.
++	 * (Of the last component only: cn_nameiop is that of the whole path, and what lies on the
++	 * way, as Preferences in /Library/Preferences/x, may lead to a file system that is written.)
++	 */
++	if ((cnp->cn_flags & ISLASTCN) &&
++	    (cnp->cn_nameiop == DELETE || cnp->cn_nameiop == RENAME || cnp->cn_nameiop == CREATE)) {
+ 		return EROFS;
+ 	}
+ 	bind_mp = MOUNTTOBINDMOUNT(mp);
 diff --git a/bsd/miscfs/devfs/devfs_vfsops.c b/bsd/miscfs/devfs/devfs_vfsops.c
 --- a/bsd/miscfs/devfs/devfs_vfsops.c
 +++ b/bsd/miscfs/devfs/devfs_vfsops.c
@@ -319,6 +339,18 @@ diff --git a/bsd/miscfs/mockfs/mockfs_fsnode.c b/bsd/miscfs/mockfs/mockfs_fsnode
  			}
  		}
  
+diff --git a/bsd/miscfs/specfs/spec_vnops.c b/bsd/miscfs/specfs/spec_vnops.c
+--- a/bsd/miscfs/specfs/spec_vnops.c
++++ b/bsd/miscfs/specfs/spec_vnops.c
+@@ -247,7 +247,7 @@ struct _throttle_io_info_t {
+ struct _throttle_io_info_t _throttle_io_info[LOWPRI_MAX_NUM_DEV];
+ 
+ 
+-int     lowpri_throttle_enabled = 1;
++int     lowpri_throttle_enabled = 0;            /* (as an iPhone, whose storage orders requests by itself: held back, SpringBoard's own threads and the programs it waits for lost 0.3 to 1.5 s a read while the phone starts; debug.lowpri_throttle_enabled=1 has it back) */
+ 
+ static int spec_close_internal(struct vnode *vp, dev_t dev, int flags, vfs_context_t ctx);
+ 
 diff --git a/bsd/sys/disk_private.h b/bsd/sys/disk_private.h
 --- a/bsd/sys/disk_private.h
 +++ b/bsd/sys/disk_private.h
@@ -330,6 +362,29 @@ diff --git a/bsd/sys/disk_private.h b/bsd/sys/disk_private.h
 +	uint64_t mi_base; /* Base page number of the device (darwin: a kernel VA page number does not fit in 32 bits) */
  	uint64_t mi_size; /* Size of the device (in ) */
  } dk_memdev_info_t;
+ 
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -3063,6 +3063,19 @@ vnode_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
+ 		VATTR_RETURN(vap, va_fsid, vp->v_mount->mnt_vfsstat.f_fsid.val[0]);
+ 	}
+ 
++	/*
++	 * So can these two, when the filesystem does not say them itself. getattrlist() drops an attribute whose
++	 * va_ bit is not supported, and CoreServicesInternal asks for ATTR_CMNEXT_REALDEVID with every URL's
++	 * properties: without it _CFURLGetResourcePropertyFlags fails for every file, DesktopServices takes "/" for
++	 * neither a directory nor a volume (-43), and Files has no "On My iPhone" and Safari nowhere to save.
++	 */
++	if (VATTR_NOT_RETURNED(vap, va_devid)) {
++		VATTR_RETURN(vap, va_devid, vp->v_mount->mnt_vfsstat.f_fsid.val[0]);
++	}
++	if (VATTR_NOT_RETURNED(vap, va_fsid64)) {
++		VATTR_RETURN(vap, va_fsid64, vp->v_mount->mnt_vfsstat.f_fsid);
++	}
++
+ out:
+ 	vap->va_vaflags &= ~VA_USEFSID;
  
 diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
 --- a/bsd/vfs/vfs_attrlist.c
@@ -682,7 +737,51 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  
  #if ROUTEFS
  #include <miscfs/routefs/routefs.h>
-@@ -14427,6 +14428,15 @@ fsgetpath_extended(user_addr_t buf, user_size_t bufsize, user_addr_t user_fsid,
+@@ -6747,9 +6748,43 @@ delete(__unused proc_t p, struct delete_args *uap, __unused int32_t *retval)
+ /*
+  * Delete a name from the filesystem using POSIX semantics.
+  */
++static int renameat_internal(vfs_context_t ctx, int fromfd, user_addr_t from, int tofd, user_addr_t to, int segflg, u_int uflags);
++
++/*
++ * chronod's state of the last boot (the widgets' timelines) has SpringBoard wait for chronod for ever at the boot logo
++ * (userland/init/var_store.c, SKIP). init drops MobileGestalt's cache from the data volume on the flash at every start,
++ * before launchd: with that, this is put aside too. Boot-arg chronod_state=1: kept.
++ */
++static void
++darwin_chronod_aside(user_addr_t path)
++{
++	static bool looked;
++	static const char state[] = "/private/var/mobile/Library/chronod";
++	char name[200], aside[64];
++	size_t length;
++	uint32_t keep = 0;
++	int error;
++
++	if (looked || proc_selfpid() != 1) {
++		return;
++	}
++	if (copyinstr(path, name, sizeof(name), &length) != 0 || strnstr(name, "com.apple.MobileGestalt.plist", sizeof(name)) == NULL) {
++		return;
++	}
++	looked = true;
++	if (PE_parse_boot_argn("chronod_state", &keep, sizeof(keep)) && keep != 0) {
++		return;
++	}
++	snprintf(aside, sizeof(aside), "/private/var/tmp/chronod-%lld", (long long)mach_absolute_time() ^ ((long long)random() << 20));
++	error = renameat_internal(vfs_context_current(), AT_FDCWD, CAST_USER_ADDR_T(state), AT_FDCWD, CAST_USER_ADDR_T(aside),
++	    UIO_SYSSPACE, 0);
++	printf("chronod: the last boot's state put aside as %s: %d\n", aside, error);
++}
++
+ int
+ unlink(__unused proc_t p, struct unlink_args *uap, __unused int32_t *retval)
+ {
++	darwin_chronod_aside(uap->path);
+ 	return unlinkat_internal(vfs_context_current(), AT_FDCWD, NULLVP,
+ 	           uap->path, UIO_USERSPACE, 0);
+ }
+@@ -14427,6 +14462,15 @@ fsgetpath_extended(user_addr_t buf, user_size_t bufsize, user_addr_t user_fsid,
  	int error;
  
  	if (options & ~(FSOPT_NOFIRMLINKPATH | FSOPT_ISREALFSID)) {
@@ -698,7 +797,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  		return EINVAL;
  	}
  
-@@ -14456,6 +14466,18 @@ fsgetpath_extended(user_addr_t buf, user_size_t bufsize, user_addr_t user_fsid,
+@@ -14456,6 +14500,18 @@ fsgetpath_extended(user_addr_t buf, user_size_t bufsize, user_addr_t user_fsid,
  
  	*retval = (user_ssize_t)length; /* may be superseded by error */
  out:

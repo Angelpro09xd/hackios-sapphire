@@ -579,13 +579,13 @@ prof_all_thread(__unused void *arg, __unused wait_result_t wr)
  * ("dthreads:"). The process's images outside the shared cache, and the cache's slide, come once, as dprof's.
  */
 #define THREADS_MAX     192
-#define THREADS_FRAMES  14
+#define THREADS_FRAMES  36
 static char threads_name[17];
 
 static void
 threads_line(vm_map_t map, thread_t th, uint64_t now)
 {
-	char line[640], tname[64];
+	char line[1024], tname[64];
 	int at = 0;
 	uint64_t ago = 0;
 
@@ -619,7 +619,9 @@ threads_line(vm_map_t map, thread_t th, uint64_t now)
 			fp = frame[0];
 		}
 	}
-	darwin_tl("%s\n", line);
+	for (int from = 0; from < at && from < (int)sizeof(line) - 1; from += 150) {
+		darwin_tl("dth %llu.%d %.150s\n", thread_tid(th), from / 150, line + from);
+	}
 }
 
 static void

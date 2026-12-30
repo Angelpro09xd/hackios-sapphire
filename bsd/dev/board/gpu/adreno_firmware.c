@@ -96,7 +96,7 @@ const uint8_t *
 adreno_image_file(const char *directory, const char *name, uint64_t *size)
 {
 	int disk = -1;
-	const uint8_t *data = darwin_image_file(directory, name, size, &disk);  /* (bsd/dev/board/storage/image.c) */
+	const uint8_t *data = adreno_a610 ? adreno_a610_file(name, size) : darwin_image_file(directory, name, size, &disk);  /* (bsd/dev/board/storage/image.c) */
 
 	if (data == NULL) {
 		step_say("no %s/%s in the small image: put the phone's /vendor/firmware/%s into fw-gpu/ and run "
@@ -160,6 +160,9 @@ zap_header(uint64_t *phys)
 		step_say("the file is not the header followed by the hashes alone: not what TrustZone takes\n");
 		return false;
 	}
+	if (adreno_a610) {
+		return adreno_a610_low_copy(header, size, phys);
+	}
 	if (kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		step_say("no memory\n");
 		return false;
@@ -214,7 +217,7 @@ adreno_step_zap_signature(void)
  * (Step 21 is what tells whether the 3D core gets out of secure mode with it.) There was a
  * boot-arg adreno_zap=0 for the second and later runs of a started phone; nothing reads it now.
  */
-#define ZAP_MEMORY              0x8b71a000ull
+#define ZAP_MEMORY              (adreno_a610 ? 0x55a15000ull : 0x8b71a000ull)
 #define ZAP_MEMORY_SIZE         0x2000u
 
 /* TrustZone is to give the zap shader up, and its memory with it. */

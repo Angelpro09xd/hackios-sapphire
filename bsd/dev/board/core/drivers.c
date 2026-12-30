@@ -120,6 +120,8 @@ darwin_drivers_init(void)
 	}
 	darwin_board_init();            /* which board this is and what it has, in the log (board/board.c) */
 
+	darwin_failsafe_init();         /* boot-arg failsafe=1: a reset leads to fastboot */
+
 	/* the processor */
 	if (CONFIG_QCOM_SCMI_PERF) {
 		darwin_scmi_perf_init();  /* firmware performance levels and limits */
@@ -149,6 +151,7 @@ darwin_drivers_init(void)
 		darwin_ufs_init();  /* the phone's storage, read only */
 	}
 	darwin_net_init();             /* en0, if something carries its frames */
+	darwin_usb_ecm_init();          /* boot-arg usbnet=2: ue0, Ethernet over the USB port (sm6225) */
 	if (CONFIG_DISPLAY_PROBE) {
 		darwin_display_scan_init();  /* boot-args display_probe=1, display_clocks=1: a look at what the panel is sent */
 	}
@@ -163,6 +166,8 @@ darwin_drivers_init(void)
 	}
 
 	/* what talks to the other processors */
+	darwin_vibra_init();            /* sm6225: the vibration motor (boot-arg vibra=0: not) */
+	darwin_wcn3990_init();          /* boot-args modem=1 wifi=1: sm6225's modem processor and the radio it runs */
 	if (CONFIG_WIFI_WCN6750) {
 		darwin_wifi_init();  /* boot-arg wifi=1 */
 	}
@@ -197,7 +202,9 @@ darwin_drivers_init(void)
 		darwin_bt_uart_init();  /* boot-arg bt=1: Bluetooth UART identification, after RPMh/SPMI users */
 	}
 	if (CONFIG_BT_WCN6750) {
-		darwin_bt_wcn6750_init();  /* boot-arg bt=N: a WCN6750 wired as redwood's, for bluetoothd */
+		{ extern void sapphire_camera_init(void); sapphire_camera_init(); }     /* boot-arg cam=1: sapphire's cameras */
+		{ extern void sapphire_torch_init(void); sapphire_torch_init(); }       /* boot-arg torch=N: sapphire's flashlight */
+		darwin_bt_wcn3950_init();  /* boot-arg bt=N: sapphire's WCN3950, for bluetoothd */
 	}
 
 	/* storage that is not the phone's own */

@@ -77,6 +77,7 @@
 #include <sys/board/drivers.h>
 
 #include "kernel.h"
+#include <sys/proc.h>
 #include "backlight_core.h"
 #include "board.h"
 #include "log.h"
@@ -117,6 +118,7 @@ static struct bl_profile profile;
 static uint32_t mode;                   /* backlight=: 0 off, 1 look only, 2 in use */
 static bool chosen;
 /* (the display driver asks, from its own thread, while the drivers are started: the second to ask waits for the first's answer) */
+extern boolean_t preemption_enabled(void);
 static LCK_GRP_DECLARE(bl_lock_group, "backlight");
 static LCK_MTX_DECLARE(bl_choose_lock, &bl_lock_group);
 
@@ -396,11 +398,11 @@ int_clear(uint32_t bits)
 static bool found_known, found_cmd_mode;
 static uint32_t found_dma_control;
 
+/* WORDS (N of them, LENGTH bytes of commands) to the panel; RAW: the brightness they set, for what is said. dcs_lock held. */
 static bool
-dcs_send(uint32_t raw)
+dcs_send_words(const uint32_t *words, unsigned n, uint32_t length, uint32_t raw)
 {
-	uint32_t words[4], length = 0, control, dma_control;
-	unsigned n = bl_dcs_brightness_words(raw, profile.bytes, profile.little_endian, 0, words, &length);
+	uint32_t control, dma_control;
 	bool sent, error;
 
 	/* (`broken' is the caller's to look at: the run's end tries once more even so) */
@@ -477,6 +479,181 @@ dcs_send(uint32_t raw)
 	}
 	error_said = error;
 	return true;
+}
+
+static LCK_MTX_DECLARE(dcs_lock, &bl_lock_group);      /* one command at a time: the light's and the fingerprint reader's */
+
+static bool
+dcs_send(uint32_t raw)
+{
+	uint32_t words[4], length = 0;
+	const unsigned n = bl_dcs_brightness_words(raw, profile.bytes, profile.little_endian, 0, words, &length);
+	/* (at the run's end the other cores are stopped, perhaps with the lock held) */
+	const bool locks = preemption_enabled();
+	bool sent;
+
+	if (locks) {
+		lck_mtx_lock(&dcs_lock);
+	}
+	sent = dcs_send_words(words, n, length, raw);
+	if (locks) {
+		lck_mtx_unlock(&dcs_lock);
+	}
+	return sent;
+}
+
+/*
+ * A panel's command sequence as Qualcomm's device trees write them -- for each: type, last, channel, flags, wait, length (two
+ * bytes, the high one first), payload -- sent in batches the FIFO holds, each batch between two frames: the light under the finger
+ * for the fingerprint reader (iokit/Kernel/arm/SweetQsee.cpp). 0; -1 no such panel here; -2 the display off; -3 not all sent.
+ */
+/*
+ * 64 bytes: the most Linux's driver puts in this FIFO (DSI_CTRL_MAX_CMD_FIFO_STORE_SIZE, its 4 bytes of header in it). With 128
+ * it overflowed: the panel got half a sequence and the controller took no command after it (2026-12-28).
+ */
+#define DSI_BATCH_WORDS         15u
+int
+darwin_dsi_sequence(const uint8_t *seq, uint32_t length)
+{
+	uint32_t words[DSI_BATCH_WORDS + 2], at = 0, last = 0;
+	unsigned n = 0;
+	int result = 0;
+
+	const bool locks = preemption_enabled();        /* (as in dcs_send()) */
+
+	if (profile.backend != BL_DCS) {
+		return -1;
+	}
+	if (locks) {
+		lck_mtx_lock(&dcs_lock);
+	}
+	while (result == 0 && (at < length || n != 0)) {
+		uint32_t size = 0, need = 0;
+
+		if (at < length) {
+			if (length - at < 7 || (size = (uint32_t)seq[at + 5] << 8 | seq[at + 6]) == 0 || size > length - at - 7) {
+				result = -3;
+				break;
+			}
+			need = 1 + (size + 3) / 4;
+			if (need > DSI_BATCH_WORDS) {
+				result = -3;
+				break;
+			}
+		}
+		if (n != 0 && (at >= length || n + need > DSI_BATCH_WORDS)) {
+			const uint32_t bytes = n * 4;
+
+			words[last] |= (uint32_t)DSI_CMD_LAST << 24;
+			if (n & 1) {
+				words[n++] = 0;
+			}
+			result = dcs_send_words(words, n, bytes, 0) ? 0 : -3;
+			n = 0;
+			continue;
+		}
+		last = n;
+		words[n++] = size | (uint32_t)DSI_DT_DCS_LONG_WRITE << 16 | (uint32_t)DSI_CMD_LONG << 24;
+		for (uint32_t i = 0; i < size; i += 4, n++) {
+			words[n] = 0xffffffffu;
+			memcpy(&words[n], seq + at + 7 + i, MIN(4u, size - i));
+		}
+		at += 7 + size;
+	}
+	if (locks) {
+		lck_mtx_unlock(&dcs_lock);
+	}
+	return result;
+}
+
+/*
+ * The panel's own spot under the finger (local HBM: a disc of 1000 nits it draws itself over the fingerprint reader, the rest of
+ * the picture as it was). The sequences are the panel's and come from the reader's driver, once. Whoever lights it, it does not
+ * stay lit: bl_thread() puts it out after SPOT_MS, when the display goes off, and again every tick for as long as the panel could
+ * not be told; darwin_backlight_quiesce() at the run's end.
+ */
+#define SPOT_MS                 4000
+static const uint8_t *spot_seq_on, *spot_seq_off;
+static uint32_t spot_on_length, spot_off_length;
+static volatile bool spot_lit;
+static volatile uint64_t spot_until;
+static uint32_t spot_failed;                    /* times it could not be lit, one after another: 2 and it is not used */
+static LCK_MTX_DECLARE(spot_lock, &bl_lock_group);
+
+void
+darwin_panel_spot_set(const uint8_t *on, uint32_t on_length, const uint8_t *off, uint32_t off_length)
+{
+	spot_on_length = on_length;
+	spot_off_length = off_length;
+	spot_seq_off = off;
+	spot_seq_on = on;
+}
+
+/* put out; true when the panel was told */
+static bool
+spot_out(unsigned tries)
+{
+	const bool was_broken = broken;
+
+	while (tries-- != 0) {
+		if (darwin_dsi_sequence(spot_seq_off, spot_off_length) == 0) {
+			spot_lit = false;
+			broken = was_broken;            /* (it listens after all) */
+			return true;
+		}
+	}
+	return false;
+}
+
+/* 0 done; -1 the panel has no spot of its own or it cannot be used; -2 the display is off; -3 not all sent (and put out again) */
+int
+darwin_panel_spot(bool on)
+{
+	uint64_t length;
+	int result = 0;
+
+	if (profile.backend != BL_DCS || spot_seq_on == NULL || (on && (broken || spot_failed >= 2))) {
+		return -1;
+	}
+	if (on && power != 1) {
+		return -2;
+	}
+	lck_mtx_lock(&spot_lock);
+	if (on) {
+		nanoseconds_to_absolutetime(SPOT_MS * NSEC_PER_MSEC, &length);
+		spot_until = mach_absolute_time() + length;
+		spot_lit = true;                        /* (before: half sent is lit too) */
+		result = darwin_dsi_sequence(spot_seq_on, spot_on_length);
+		if (result != 0) {
+			spot_failed++;
+			(void)spot_out(5);
+			say("backlight: the panel's spot could not be lit (%u)\n", spot_failed);
+			result = -3;
+		} else {
+			spot_failed = 0;
+		}
+	} else if (!spot_out(5)) {
+		spot_until = 0;
+		say("backlight: the panel's spot could not be put out: tried again every %u ms\n", 50);
+		result = -3;
+	}
+	lck_mtx_unlock(&spot_lock);
+	bl_poke();
+	return result;
+}
+
+/* bl_thread(), every turn: true while the spot is to be looked after */
+static bool
+spot_watch(void)
+{
+	if (spot_lit && (power != 1 || mach_absolute_time() >= spot_until)) {
+		lck_mtx_lock(&spot_lock);
+		if (spot_lit && (power != 1 || mach_absolute_time() >= spot_until)) {
+			(void)spot_out(1);
+		}
+		lck_mtx_unlock(&spot_lock);
+	}
+	return spot_lit;
 }
 
 /* ---- the light, followed ------------------------------------------------------------------------- */
@@ -573,12 +750,15 @@ apply_dark(void)
 
 #define TICK_MS         50
 
+static volatile uint64_t boost_until;   /* the light at its most until then (absolute time): the fingerprint reader's; 0 not */
+
 static void
 bl_thread(__unused void *argument, __unused wait_result_t result)
 {
 	uint32_t now = user_level << 10;        /* in 1024ths of a level */
 	uint32_t reference_mlx = ambient_mlx, target = automatic ? bl_auto_target(ambient_mlx, auto_offset) : user_level;
-	bool dark = false;
+	bool dark = false, boosted = false;
+	uint32_t before = 0;
 	bool behind = !apply(user_level);       /* the panel not told what `now' is: to be tried again */
 
 	for (;;) {
@@ -590,6 +770,8 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 		uint32_t seen = pokes, on = power, cap = thermal_cap, lux = ambient_mlx, goal, want;
 		bool by_hand = automatic == 0;
 
+		const bool spot = spot_watch();
+
 		want = by_hand ? user_level : bl_auto_target(lux, auto_offset);
 		if (on == 0) {
 			/* dark once the panel was told; until then tried again every tick (no use once broken) */
@@ -597,7 +779,7 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 				dark = apply_dark();
 			}
 			behind = true;                  /* lit again at once, where it was, when it is switched on */
-			if (dark || broken) {
+			if ((dark || broken) && !spot) {
 				assert_wait(&poke, THREAD_UNINT);
 			} else {
 				assert_wait_timeout(&poke, THREAD_UNINT, TICK_MS, NSEC_PER_MSEC);
@@ -620,6 +802,24 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 		}
 		goal = on == 2 && target > BL_DIMMED_MAX ? BL_DIMMED_MAX : target;
 		goal = goal > cap ? cap : goal;
+		if (boost_until != 0) {
+			if (mach_absolute_time() < boost_until) {
+				if (!boosted) {
+					boosted = true;
+					before = now;
+				}
+				goal = BL_LEVEL_MAX;
+				now = goal << 10;
+				behind = behind || shown_level != BL_LEVEL_MAX;
+			} else {
+				boost_until = 0;
+			}
+		}
+		if (boosted && boost_until == 0) {
+			boosted = false;                /* at once back where it was */
+			now = before;
+			behind = true;
+		}
 		if (now != goal << 10) {
 			/* by hand: there in a fifth of a second; automatic: bl_step()'s pace */
 			now = by_hand ? (now < goal << 10 ? now + ((goal << 10) - now + 3) / 4 :
@@ -630,7 +830,7 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 			behind = !apply((now + 512) >> 10);
 		}
 		/* asleep until poked only with nothing more to do: a send that failed is tried again at the next tick */
-		if (now == goal << 10 && by_hand && (!behind || broken)) {
+		if (now == goal << 10 && by_hand && boost_until == 0 && !spot && (!behind || broken)) {
 			assert_wait(&poke, THREAD_UNINT);
 		} else {
 			assert_wait_timeout(&poke, THREAD_UNINT, TICK_MS, NSEC_PER_MSEC);
@@ -678,6 +878,21 @@ darwin_backlight_lit(void)
 	return power != 0;
 }
 
+/* the fingerprint reader: the light at its most while a finger is looked at, 3 seconds and no longer whatever becomes of the reader */
+int
+darwin_backlight_boost(bool on)
+{
+	uint64_t length;
+
+	if (profile.backend == BL_NONE || broken || power == 0) {
+		return -1;
+	}
+	nanoseconds_to_absolutetime(3 * NSEC_PER_SEC, &length);
+	boost_until = on ? mach_absolute_time() + length : 0;
+	bl_poke();
+	return 0;
+}
+
 /* the thermal limiter (bsd/dev/board/power/thermal.c): the most the panel may show, 0 to 1000 */
 void
 darwin_backlight_set_cap(uint32_t level)
@@ -717,6 +932,12 @@ sysctl_level SYSCTL_HANDLER_ARGS
 	}
 	if (arg1 == &user_level) {
 		value = value > BL_LEVEL_MAX ? BL_LEVEL_MAX : value;
+		if (value < 30 && user_level >= 30) {
+			char who[32] = "?";
+
+			proc_selfname(who, sizeof(who));
+			printf("backlight: level %u, almost dark, asked for by %s[%d] (it was %u)\n", value, who, proc_selfpid(), user_level);
+		}
 		user_level = value;
 		if (automatic) {
 			/* by hand while automatic: the curve moves by the difference */
@@ -754,6 +975,23 @@ SYSCTL_UINT(_hw_backlight, OID_AUTO, cap, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLAT
     "the most the panel may show while the phone is hot");
 SYSCTL_INT(_hw_backlight, OID_AUTO, offset, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(int32_t *, &auto_offset), 0,
     "the user's move of the automatic curve");
+
+/* spot: 0 the panel has none (or it failed), 1 it has, 2 lit. Written by root: 1 lights it, 0 puts it out (sent even when it is not lit) */
+static int
+sysctl_spot SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int value = profile.backend != BL_DCS || spot_seq_on == NULL || broken || spot_failed >= 2 ? 0 : spot_lit ? 2 : 1, changed = 0;
+	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+
+	if (error == 0 && changed) {
+		error = darwin_panel_spot(value != 0) == 0 ? 0 : EIO;
+	}
+	return error;
+}
+
+SYSCTL_PROC(_hw_backlight, OID_AUTO, spot, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_spot, "I",
+    "the panel's own light under the finger");
 
 static int
 sysctl_names SYSCTL_HANDLER_ARGS
@@ -817,6 +1055,9 @@ darwin_backlight_quiesce(void)
 {
 	if (profile.backend != BL_DCS || profile.raw_restore == 0) {
 		return;
+	}
+	if (spot_lit) {
+		(void)spot_out(3);
 	}
 	if (dcs_send(profile.raw_restore)) {
 		say("backlight: at the run's end: the panel back at %u\n", profile.raw_restore);

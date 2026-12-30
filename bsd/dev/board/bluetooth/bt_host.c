@@ -62,6 +62,55 @@ static uint32_t said;           /* (how many have been) */
  */
 static uint32_t trace_some;
 
+/*
+ * Calls (and ringtones) on a headset: bluetoothd sets the synchronous connection up for wide-band speech as a Broadcom chip
+ * takes it -- Setup Synchronous Connection, "transparent" air coding -- and then writes 16-bit samples, 16000 a second, for that
+ * chip to encode as mSBC (it was told so by a vendor command, 0xfd02). Another controller sends the samples through the air as
+ * they are, and nothing is heard. HCI's own way to say the same is Enhanced Setup Synchronous Connection (0x043d):
+ * sysctl kern.darwin.bt_sco: 1 the controller encodes and decodes mSBC (or CVSD), the samples over HCI; 2 enhanced, but
+ * transparent; 0 as bluetoothd asked.
+ */
+static int sco_mode = 1;
+static uint32_t sco_in, sco_out;        /* packets of voice from and to the controller */
+
+static unsigned
+sco_setup(const uint8_t *c, unsigned n, uint8_t *out)
+{
+	const unsigned air = n == 21 ? c[16] & 3 : 0;   /* the voice setting: 3 transparent, 0 CVSD */
+	const bool wide = air == 3, clear = wide && sco_mode == 2;
+	const uint32_t samples = clear ? 8000 : wide ? 32000 : 16000;   /* bytes a second over HCI */
+	uint8_t *p = out;
+
+	if (sco_mode == 0 || n != 21 || c[0] != BT_H4_COMMAND || c[1] != 0x28 || c[2] != 0x04 || (air != 3 && air != 0)) {
+		return 0;
+	}
+	*p++ = BT_H4_COMMAND; *p++ = 0x3d; *p++ = 0x04; *p++ = 59;
+	memcpy(p, c + 4, 10); p += 10;                  /* the handle, the bandwidth each way */
+	for (int i = 0; i < 2; i++) {                   /* the coding in the air */
+		*p++ = clear ? 3 : wide ? 5 : 2; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0;
+	}
+	for (int i = 0; i < 2; i++) {                   /* a frame of it */
+		*p++ = 60; *p++ = 0;
+	}
+	for (int i = 0; i < 2; i++) {
+		*p++ = (uint8_t)samples; *p++ = (uint8_t)(samples >> 8); *p++ = 0; *p++ = 0;
+	}
+	for (int i = 0; i < 2; i++) {                   /* the coding over HCI: samples */
+		*p++ = clear ? 3 : 4; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0;
+	}
+	for (int i = 0; i < 2; i++) {
+		*p++ = clear ? 8 : 16; *p++ = 0;
+	}
+	*p++ = 2; *p++ = 2;                             /* two's complement */
+	*p++ = 0; *p++ = 0;
+	*p++ = 0; *p++ = 0;                             /* the data's path: HCI */
+	*p++ = clear ? 0 : 1; *p++ = clear ? 0 : 1;
+	*p++ = c[14]; *p++ = c[15];                     /* latency */
+	*p++ = c[19]; *p++ = c[20];                     /* packet types */
+	*p++ = c[18];                                   /* retransmission */
+	return (unsigned)(p - out);
+}
+
 static int
 trace_sysctl SYSCTL_HANDLER_ARGS
 {
@@ -123,6 +172,10 @@ trace_packet(char way, const uint8_t *p, unsigned n)
 	}
 	say("bt: %c#%u %u bytes: %s%s\n", way, said, n, line, n > 24 ? "..." : "");
 }
+
+SYSCTL_INT(_kern_darwin, OID_AUTO, bt_sco, CTLFLAG_RW | CTLFLAG_LOCKED, &sco_mode, 0, "voice: 1 encoded by the controller, 2 transparent, 0 as asked");
+SYSCTL_UINT(_kern_darwin, OID_AUTO, bt_sco_in, CTLFLAG_RD | CTLFLAG_LOCKED, &sco_in, 0, "packets of voice from the controller");
+SYSCTL_UINT(_kern_darwin, OID_AUTO, bt_sco_out, CTLFLAG_RD | CTLFLAG_LOCKED, &sco_out, 0, "packets of voice to it");
 
 static LCK_GRP_DECLARE(bt_host_lck_grp, "board-bt");
 static LCK_MTX_DECLARE(bt_host_lock, &bt_host_lck_grp);
@@ -758,6 +811,10 @@ carry(__unused void *parameter, __unused wait_result_t result)
 				uint16_t asked = 0;
 				unsigned t = bt_translate(to_controller, (unsigned)n, quirks, translated, sizeof(translated), &asked);
 
+				if (t == 0 && (t = sco_setup(to_controller, (unsigned)n, translated)) > 0) {
+					asked = 0x0428;
+				}
+				sco_out += to_controller[0] == BT_H4_SCO;
 				if (t > 0) {
 					unsigned slot = 0;
 
@@ -805,6 +862,12 @@ carry(__unused void *parameter, __unused wait_result_t result)
 		    k++) {
 			received++;
 			trace_packet('<', from_controller, (unsigned)length);
+			sco_in += from_controller[0] == BT_H4_SCO;
+			if (from_controller[0] == BT_H4_EVENT && from_controller[1] == 0x2c && length >= 20) {
+				say("bt: voice: status %#x, handle %#x, link %u, %u/%u bytes, air mode %u (bt_sco %d)\n", from_controller[3],
+				    from_controller[4] | from_controller[5] << 8, from_controller[12], from_controller[15], from_controller[17],
+				    from_controller[19], sco_mode);
+			}
 			for (unsigned slot = 0; slot < PENDING; slot++) {
 				if (pending[slot].sent != 0 && bt_untranslate(from_controller, (unsigned)length, pending[slot].sent,
 				    pending[slot].asked)) {

@@ -90,6 +90,8 @@ struct apfs_rwmount {
 	struct apfs_rwnode  *rm_written;        /* (rm_nlock) the nodes written to or grown since the last commit */
 	uint64_t             rm_n_ordered;      /* their pushes ahead of a commit */
 	uint32_t             rm_mount_time, rm_last_mtime;
+	decl_lck_mtx_gate_data(, rm_commit_gate);       /* shut while there is one: who waits lends it its priority */
+	uint64_t             rm_commit_seq, rm_commit_done, rm_commits_shared;  /* begun; the last that went well; fsyncs another's answered */
 	uint64_t             rm_commits, rm_commit_us, rm_commit_us_max, rm_ops, rm_fsyncs, rm_purged;
 	/* where the time goes (microseconds, counts): kern.apfs_rw */
 	uint64_t             rm_t_dread, rm_n_dread, rm_t_dwrite, rm_n_dwrite, rm_t_flush, rm_n_flush;
@@ -157,6 +159,7 @@ uint32_t rw_attr_from(struct vnode_attr *vap, enum vtype type, uint32_t dir_pcla
 int rw_make(vnode_t dvp, vnode_t *vpp, struct componentname *cnp, struct vnode_attr *vap, enum vtype type, const char *target);
 int rw_dev_read(void *ctx, uint64_t off, void *buf, size_t len);
 int rw_dev_write(void *ctx, uint64_t off, const void *buf, size_t len);
+int rw_dev_write_blocks(void *ctx, uint32_t bs, const struct apfs_wio *v, uint32_t n);
 int rw_dev_flush(void *ctx);
 void rw_cache_lock(void *ctx);
 void rw_cache_unlock(void *ctx);

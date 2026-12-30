@@ -379,6 +379,9 @@ apfs_vnop_getattr(struct vnop_getattr_args *ap)
 	VATTR_RETURN(vap, va_fsid, (uint32_t)vfs_statfs(am->am_mp)->f_fsid.val[0]);
 	VATTR_RETURN(vap, va_filerev, 0);
 	VATTR_RETURN(vap, va_gen, 0);
+	VATTR_RETURN(vap, va_document_id, 0);
+	VATTR_RETURN(vap, va_write_gencount, 1);
+	VATTR_RETURN(vap, va_extflags, 0);
 	VATTR_RETURN(vap, va_type, vnode_vtype(vp));
 
 	/* the times are nanoseconds since the Unix epoch */

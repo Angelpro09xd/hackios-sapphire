@@ -287,10 +287,13 @@ diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
  	for (;;) {
  #if defined(__arm__) || defined(__arm64__)
  		/* On arm32, which doesn't have a WFE timeout, this may not return.  But that should be OK on this path. */
-@@ -1390,6 +1424,7 @@ panic_stackshot_release_lock(void)
+@@ -1390,6 +1424,10 @@ panic_stackshot_release_lock(void)
  static void
  kdp_machine_reboot_type(unsigned int type, uint64_t debugger_flags)
  {
++	extern void darwin_lastlog_keep(void);
++
++	darwin_lastlog_keep();
 +	loader_return();
  	if ((type == kPEPanicRestartCPU) && (debugger_flags & DEBUGGER_OPTION_SKIP_PANICEND_CALLOUTS)) {
  		PEHaltRestart(kPEPanicRestartCPUNoCallouts);
@@ -332,6 +335,21 @@ diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
  
  	exception_info_t info = {
  		/*
+diff --git a/osfmk/kern/host.c b/osfmk/kern/host.c
+--- a/osfmk/kern/host.c
++++ b/osfmk/kern/host.c
+@@ -828,7 +828,10 @@ vm_stats(void *info, unsigned int *count)
+ 	natural_t speculative_count = vm_page_speculative_count;
+ 	natural_t throttled_count = vm_page_throttled_count;
+ 
+-	if (*count > HOST_VM_INFO64_COUNT) {
++	static bool said;
++
++	if (*count > HOST_VM_INFO64_COUNT && !said) {       /* (iOS 27's is longer: once is enough) */
++		said = true;
+ 		vm_log_error("host_statistics64() count is larger than expected "
+ 		    "(actual:%u > HOST_VM_INFO64_COUNT:%u). This is most likely a bug in "
+ 		    "%s [%d] and is likely to result in memory corruption. The buffer count "
 diff --git a/osfmk/kern/kalloc.c b/osfmk/kern/kalloc.c
 --- a/osfmk/kern/kalloc.c
 +++ b/osfmk/kern/kalloc.c
@@ -492,6 +510,89 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  				/* secondary can only run realtime thread */
  				if (select_outcome == IDLE_NONE) {
  					select_outcome = IDLE_SMT_PAIR_REALTIME;
+@@ -3859,6 +3897,58 @@ thread_dispatch(
+ #endif
+ }
+ 
++/*
++ * kern.kwaits: the long waits nobody may interrupt (a page being read, a lock), and the long whiles a thread that could run
++ * was given no processor: when, whose, how long of each, and where in the kernel. kern.kwaits_ms: from how many ms (0: none).
++ */
++struct darwin_espera {
++	uint64_t        at_ms;
++	int32_t         pid;
++	uint32_t        waited_ms, queued_ms, pri;
++	uint64_t        pc[17];
++} darwin_esperas[4096];
++uint32_t _Atomic darwin_esperas_next;
++uint32_t darwin_esperas_ms = 200;
++
++static __attribute__((noinline)) void
++darwin_espera_larga(thread_t self, uint64_t from, uint64_t to, bool unint)
++{
++	const uint64_t woken = self->last_made_runnable_time > from && self->last_made_runnable_time < to ?
++	    self->last_made_runnable_time : from;
++	const task_t task = get_threadtask(self);
++	uint64_t waited, queued, at;
++
++	absolutetime_to_nanoseconds(woken - from, &waited);
++	absolutetime_to_nanoseconds(to - woken, &queued);
++	absolutetime_to_nanoseconds(from, &at);
++	waited /= NSEC_PER_MSEC;
++	queued /= NSEC_PER_MSEC;
++	if (task == kernel_task || !((unint && waited >= darwin_esperas_ms) || queued >= darwin_esperas_ms)) {
++		return;
++	}
++	const uint32_t n = os_atomic_inc_orig(&darwin_esperas_next, relaxed);
++
++	if (n >= sizeof(darwin_esperas) / sizeof(darwin_esperas[0])) {
++		return;
++	}
++	struct darwin_espera *e = &darwin_esperas[n];
++	uint64_t *fp = __builtin_frame_address(0);
++	unsigned d = 0;
++
++	e->at_ms = at / NSEC_PER_MSEC;
++	e->pid = task_pid(task);
++	e->waited_ms = (uint32_t)waited;
++	e->queued_ms = (uint32_t)queued;
++	e->pri = (uint32_t)self->sched_pri;
++	while (d < 17 && (uintptr_t)fp >= self->kernel_stack && (uintptr_t)fp + 16 <= self->kernel_stack + kernel_stack_size) {
++		e->pc[d++] = fp[1];
++		if (fp[0] <= (uintptr_t)fp) {
++			break;
++		}
++		fp = (uint64_t *)fp[0];
++	}
++}
++
+ /*
+  *	thread_block_reason:
+  *
+@@ -3916,6 +4006,9 @@ thread_block_reason(
+ 		    reason, VM_KERNEL_UNSLIDE(continuation), 0, 0, 0);
+ 	}
+ 
++	const uint64_t from = mach_absolute_time();
++	const bool unint = (self->state & TH_UNINT) != 0;
++
+ 	do {
+ 		thread_lock(self);
+ 		new_thread = thread_select(self, processor, &reason);
+@@ -3923,6 +4016,13 @@ thread_block_reason(
+ 	} while (!thread_invoke(self, new_thread, reason));
+ 
+ 	splx(s);
++	if (darwin_esperas_ms != 0) {
++		const uint64_t to = mach_absolute_time();
++
++		if (to - from > 384000) {               /* (20 ms of the 19.2 MHz clock: the rest is counted aside) */
++			darwin_espera_larga(self, from, to, unint);
++		}
++	}
+ 
+ 	return self->wait_result;
+ }
 diff --git a/osfmk/kern/stack.c b/osfmk/kern/stack.c
 --- a/osfmk/kern/stack.c
 +++ b/osfmk/kern/stack.c
@@ -586,6 +687,20 @@ diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 -
  	bsd_scale_setup(scale);
  }
+diff --git a/osfmk/kern/task_policy.c b/osfmk/kern/task_policy.c
+--- a/osfmk/kern/task_policy.c
++++ b/osfmk/kern/task_policy.c
+@@ -1233,6 +1233,10 @@ task_policy_update_internal_locked(task_t task, bool in_create, task_pend_token_
+ 
+ 	/* Reflect task role transitions into the coalition role counters */
+ 	if (prev.tep_role != next.tep_role) {
++#if CONFIG_THREAD_GROUPS && CONFIG_SCHED_EDGE
++		extern void ui_first_role(void);
++		ui_first_role();         /* (osfmk/arm64/ui_first.c) */
++#endif
+ 		if (task_policy_update_coalition_focal_tasks(task, prev.tep_role, next.tep_role, pend_token)) {
+ 			update_sfi = true;
+ 		}
 diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
 --- a/osfmk/kern/thread.c
 +++ b/osfmk/kern/thread.c

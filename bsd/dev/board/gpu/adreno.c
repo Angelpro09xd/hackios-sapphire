@@ -132,7 +132,13 @@ adreno_stale_stop(void)
 void
 adreno_block_stop(void)
 {
-	bool power_off = adreno_cx_ours;               /* (also where a step failed before the GMU had its memory: steps 5 to 12) */
+	bool power_off;
+
+	if (adreno_a610) {
+		adreno_a610_stop();
+		return;
+	}
+	power_off = adreno_cx_ours;               /* (also where a step failed before the GMU had its memory: steps 5 to 12) */
 
 	bringup.step = 0;
 	bringup.new_from = ~0u;
@@ -336,6 +342,7 @@ darwin_adreno_init(void)
 	uint32_t only = 0, done = 0, failed = 0, keep = 0;
 	bool by_itself = false;
 
+	if (!adreno_a610_board()) {
 	if (!darwin_board_has(DARWIN_HAS_GPU_A660)) {
 		return;                 /* no Adreno on this board: nothing to say */
 	}
@@ -349,12 +356,13 @@ darwin_adreno_init(void)
 		adreno_profile = NULL;
 		return;
 	}
+	}
 	printf("adreno: %s: %s (chip %#x), %u speeds up to %u MHz, default %u MHz\n", adreno_profile->board, adreno_profile->model,
 	    adreno_profile->chip_id, adreno_profile->speed_count - 1, adreno_profile->speeds[adreno_profile->speed_count - 1].khz / 1000,
 	    adreno_profile->speeds[adreno_profile->default_speed].khz / 1000);
 
 	if (!PE_parse_boot_argn("adreno", &last_step, sizeof(last_step))) {
-		if (!(PE_parse_boot_argn("gpu", &only, sizeof(only)) && only) || !start_by_itself()) {
+		if (!(PE_parse_boot_argn("gpu", &only, sizeof(only)) && only) || !(adreno_a610 || start_by_itself())) {
 			return;
 		}
 		by_itself = true;
@@ -371,6 +379,9 @@ darwin_adreno_init(void)
 	}
 	PE_parse_boot_argn("adreno_pause", &bringup.pause_ms, sizeof(bringup.pause_ms));
 	PE_parse_boot_argn("adreno_fine", &bringup.fine, sizeof(bringup.fine));
+	if (adreno_a610) {
+		skip_steps |= ADRENO_A610_SKIPS;
+	}
 	if (last_step == 0) {
 		return;                                 /* (adreno=0: the GPU is left alone) */
 	}
@@ -383,7 +394,7 @@ darwin_adreno_init(void)
 
 	printf("adreno: steps up to %u, without those in mask %#x; step %u is the new one and waits %u ms %s\n", last_step,
 	    skip_steps, bringup.new_from, bringup.pause_ms, bringup.fine ? "before every access" : "after each announcement");
-	done = bringup_run(steps, last_step, skip_steps, &failed);
+	done = bringup_run(adreno_a610 ? adreno_a610_steps : steps, last_step, skip_steps, &failed);
 	PE_parse_boot_argn("adreno_keep", &keep, sizeof(keep));
 	if (keep) {
 		if (done >= 21 && failed == 0 && adreno_is.core_running) {        /* (step 22 asked for and failed: a core not to be kept) */

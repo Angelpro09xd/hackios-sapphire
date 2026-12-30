@@ -133,6 +133,9 @@ static const char *psci_error(int64_t status);
 void
 psci_system_reset(void)
 {
+	extern void darwin_lastlog_keep(void);
+
+	darwin_lastlog_keep();
 	int64_t status = psci_call(PSCI_SYSTEM_RESET, 0, 0, 0);
 
 	printf("psci: SYSTEM_RESET was refused: %s\n", psci_error(status));

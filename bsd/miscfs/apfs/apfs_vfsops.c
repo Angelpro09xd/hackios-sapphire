@@ -1491,6 +1491,25 @@ apfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
 		    VOL_CAP_INT_EXTENDED_ATTR;
 		VFSATTR_SET_SUPPORTED(fsap, f_capabilities);
 	}
+	/*
+	 * CoreServicesInternal reads this of "/" once in every process, and asks no volume's files for an attribute it does
+	 * not list. The VFS layer adds what it can answer itself (VFS_DFLT_ATTR_CMN), without ATTR_CMN_ACCTIME and CRTIME:
+	 * a URL's properties are taken for complete only when the access time is among them, so no URL had flags (is a
+	 * directory, is a volume...), a creation date or an access date.
+	 */
+	if (VFSATTR_IS_ACTIVE(fsap, f_attributes)) {
+		vol_attributes_attr_t *attr = &fsap->f_attributes;
+
+		bzero(attr, sizeof(*attr));
+		attr->validattr.commonattr = ATTR_CMN_VALIDMASK;
+		attr->validattr.volattr = ATTR_VOL_VALIDMASK;
+		attr->validattr.dirattr = ATTR_DIR_VALIDMASK;
+		attr->validattr.fileattr = ATTR_FILE_VALIDMASK;
+		attr->validattr.forkattr = ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_LINKID | ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_EXT_FLAGS |
+		    ATTR_CMNEXT_CLONE_REFCNT;
+		attr->nativeattr = attr->validattr;
+		VFSATTR_SET_SUPPORTED(fsap, f_attributes);
+	}
 	if (VFSATTR_IS_ACTIVE(fsap, f_vol_name)) {
 		strlcpy(fsap->f_vol_name, am->am_vol.name, MAXPATHLEN);
 		VFSATTR_SET_SUPPORTED(fsap, f_vol_name);

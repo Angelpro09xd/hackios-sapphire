@@ -1,0 +1,88 @@
+/dts-v1/;
+
+// Xiaomi Redmi Note 13 4G (sapphire, sapphiren). Started by tools/boards.py new from android.dts.
+// Every value here is to be checked against the device before it is relied on (doc/porting/porting.md).
+/ {
+	name = "sapphire";                      // what the loader puts in /chosen/darwin-board
+	description = "Xiaomi Redmi Note 13 4G";
+	soc = "sm6225";
+
+	// Nothing yet: a feature is listed once its driver has been seen to work on this board
+	// (doc/porting/porting.md goes through them in the order to try).
+	features = "buttons-pmic", "touch-ft5x06", "cpufreq-epss";
+
+	// The panel: qcom,mdss_dsi_panel_n7_38_0c_0a_fhdp_video ("n7 38 0c 0a video mode fhdp dsi panel")
+	screen {
+		statusbar-leading-shift = <0>;
+		flip-region = <0x1e00000>;      // three frames of 1080x2400 shown by address
+	};
+
+	backlight {
+		type = "dcs";
+		panel-mode = "video";
+		min = <16>;
+		max = <2047>;
+		restore = <307>;
+		bytes = <2>;
+		byte-order = "msb-first";
+	};
+
+	// The keys on the PMICs, for the feature "buttons-pmic": SPMI slave << 8 | the high byte of the
+	// peripheral's registers.
+	buttons {
+		pon = <0x008>;
+		pon-name = "the PM6125's power-on block";
+		volume-up = <0x0c4>;
+		volume-up-name = "GPIO5 of the PM6125";
+	};
+
+	rtc {
+		peripheral = <0x060>;
+		name = "the PM6125's RTC";
+	};
+
+	// The microphones' codec, for the feature "mic-wcd938x": its reset pin is from the tree.
+	mic {
+		codec-reset = <92>;
+	};
+
+	loader {
+		fb-base = <0x5C000000>;       // the device tree's splash region
+	};
+
+	// The port's own partition, on YOUR phone: made by you, and described here before the kernel may use it. Without this
+	// section it writes to no storage at all. All four values come from your own partition table (`sgdisk -i N`, or
+	// `sgdisk -p`: 4096-byte sectors); the system goes at its start, the data volume from 16 GiB on.
+	//
+	//	storage {
+	//		type-guid = "...";
+	//		unique-guid = "...";
+	//		first-lba = <...>;
+	//		last-lba = <...>;
+	//		write-first = <4190208>;   // 16 MB for the log (varlog=), then the data volume from 4194304
+	//	};
+
+	// focaltech@38 under the serial engine 2 of the phone's tree. Its I/O supply is always on; it reports half pixels
+	// across and whole ones down (seen under iOS 16).
+	touch-i2c {
+		sda = <6>;
+		scl = <7>;
+		interrupt = <80>;
+		reset = <86>;
+		address = <0x38>;
+		contacts = <10>;
+		coordinates = <2159 2399>;
+		analog-enable = <36>;
+	};
+
+	// Holding the processors back when hot (thermal=2): never slower than this, the A53s and the A73s.
+	thermal {
+		floor-mhz = <1000 1300>;
+	};
+
+	boot {
+		fastboot-product = "sapphire";
+		cpus = <1>;
+		bootargs = "console_scale=2", "launchd_unsecure_cache=1", "bootcpu=4", "thermal=0";
+	};
+};

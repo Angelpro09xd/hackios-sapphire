@@ -64,6 +64,7 @@
  * first asked 200 ms after it (they say up to 300 ms until it reports), and then every 100 ms for a second more.
  * The order of the supplies, I/O before analog as bsd/dev/board/input/fts.c has it, is not known to matter with the chip in reset.
  */
+#include <sys/sysctl.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
@@ -133,7 +134,13 @@ ft5x06_wait_us(uint32_t us)
 #define PIN_SCL                 ((unsigned)WIRED->scl)
 #define PIN_INT                 ((unsigned)WIRED->interrupt)    /* low = the chip has a report */
 #define PIN_RESET               ((unsigned)WIRED->reset)        /* low = in reset */
-#define PIN_AVDD                ((unsigned)WIRED->analog_enable)        /* high = analog supply on (if the board has one) */
+/*
+ * SM6225: the pin controller is three tiles (west 0x500000, south 0x900000, east 0xd00000: Linux pinctrl-sm6115.c), and
+ * the SoC file's pins { } is the west one, where the bus, the interrupt and the reset are. The analog supply's switch,
+ * GPIO 36, is in the east one, 0x800 pins of 0x1000 further on.
+ */
+#define AVDD_TILE               (TLMM_PHYS == 0x00500000 ? 0x800u : 0u)
+#define PIN_AVDD                ((unsigned)WIRED->analog_enable + AVDD_TILE)        /* high = analog supply on (if the board has one) */
 #define HAS_AVDD                (WIRED->analog_enable >= 0)
 #define ADDRESS                 (WIRED->address)
 
@@ -196,6 +203,7 @@ supply_off(const char *name, uint32_t *voted)
 
 /* ---- I2C by hand (as in bsd/dev/board/sensors/imu.c) ------------------------------------------------------------------- */
 
+#define I2C_GPIO_HALF_US        1       /* (the chip takes 400 kHz: a whole report is 63 bytes) */
 #include "i2c_gpio.h"                /* the two lines, a bit, a byte, the bus taken and given back */
 
 static struct i2c_gpio i2c_bus;          /* (its two pins: the board's, at the start) */
@@ -252,6 +260,60 @@ bus_take(void)
 	return false;
 }
 
+/*
+ * The same bus by the serial engine that is wired to it (sapphire: engine 2 of the QUP at 0x4ac0000, pins 6 and 7
+ * function 1, "qup2"). By hand a report keeps a core going round for 1.3 ms, 120 times a second and at a priority above
+ * the interface's, just while a finger moves it; the engine moves the bytes itself and the thread sleeps meanwhile.
+ * Taken once the chip has answered by hand, and only if it then says the same both ways (engine_up()); given up for
+ * good, back to the pins, after ENGINE_FAILURES reads in a row that fail. touch_engine=0: by hand always.
+ *
+ * Its clock: gcc-sm6115.c's (khaje has the same), voted at 0x7900c, its RCG at 0x1f3a8, on the crystal's 19.2 MHz. The
+ * votes stay when the engine is given back: Bluetooth's engine stands on the same wrapper's.
+ */
+#include "geni_i2c.h"
+#include "qcom_cc.h"
+
+#define ENGINE_PHYS             0x4a88000UL
+#define ENGINE_GCC_VOTE         0x7900c
+#define ENGINE_VOTES            (1u << 6 | 1u << 7 | 1u << 8 | 1u << 9 | 1u << 12)     /* the wrapper's M AHB, S AHB, core, core 2x; engine 2 */
+#define ENGINE_CBCR_M_AHB       0x1f004
+#define ENGINE_CBCR_S_AHB       0x1f008
+#define ENGINE_CBCR             0x1f3a4
+#define ENGINE_RCG              0x1f3a8         /* command, configuration, m, n, d, and the preset rates' switch */
+#define ENGINE_FAILURES         5
+
+static struct darwin_geni_i2c engine = { .se = { .name = "touch's engine" }, .source_hz = 19200000, .sleeps = true };
+static bool engine_on;
+static unsigned engine_failures;
+
+static void
+engine_down(void)
+{
+	if (!__atomic_exchange_n(&engine_on, false, __ATOMIC_SEQ_CST)) {
+		return;
+	}
+	if (darwin_geni_se_rd(&engine.se, GENI_SE_STATUS) & 1) {
+		(void)darwin_geni_se_cancel(&engine.se);
+	}
+	darwin_geni_i2c_release(&engine);
+	bus_give_back();
+}
+
+static bool
+engine_read(uint8_t reg, uint8_t *values, unsigned count)
+{
+	if (darwin_geni_i2c_read_reg(&engine, (uint8_t)ADDRESS, reg, values, count) == NULL) {
+		engine_failures = 0;
+		return true;
+	}
+	failed = not_acknowledged;
+	if (++engine_failures >= ENGINE_FAILURES) {
+		say("ft5x06: the serial engine fails %u times in a row: the bus by hand again\n", engine_failures);
+		engine_down();
+	}
+	return false;
+}
+
 /* the chip addressed for reading from `reg' on (it counts the register's number up across a read) */
 static bool
 read_from(uint8_t reg)
@@ -270,6 +332,9 @@ regs_read(uint8_t reg, uint8_t *values, unsigned count)
 {
 	bool answered;
 
+	if (__atomic_load_n(&engine_on, __ATOMIC_SEQ_CST)) {
+		return engine_read(reg, values, count);
+	}
 	if (!bus_take()) {
 		return false;
 	}
@@ -286,6 +351,32 @@ regs_read(uint8_t reg, uint8_t *values, unsigned count)
 }
 
 static struct { bool down; uint32_t x, y; } contact[FT5X06_CONTACTS];
+
+/*
+ * The fingerprint reader under the glass: a circle of 105 of the panel's 1080 x 2400 pixels around (540, 2109). kern.sweet_fod_press:
+ * 1 while a finger is in it; kern.sweet_fod_seq: how many times one came (iokit/Kernel/arm/SweetQsee.cpp, userland's fpd).
+ */
+int sweet_fod_press, sweet_fod_seq;
+SYSCTL_INT(_kern, OID_AUTO, sweet_fod_press, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_fod_press, 0, "a finger on the fingerprint reader");
+SYSCTL_INT(_kern, OID_AUTO, sweet_fod_seq, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_fod_seq, 0, "times a finger came on it");
+
+static void
+reader_look(void)
+{
+	int in = 0;
+
+	for (unsigned id = 0; id < FT5X06_CONTACTS; id++) {
+		if (contact[id].down) {
+			const int x = (int)(contact[id].x * 1080 / 65535) - 540, y = (int)((uint64_t)contact[id].y * 2400 / 65535) - 2109;
+
+			in |= x * x + y * y <= 105 * 105;
+		}
+	}
+	if (in && !sweet_fod_press) {
+		sweet_fod_seq++;
+	}
+	sweet_fod_press = in;
+}
 static unsigned contacts = FT5X06_CONTACTS;     /* how many fingers the board's chip reports */
 
 static unsigned
@@ -310,20 +401,36 @@ report_read(uint8_t *status, uint8_t *points, unsigned *slots)
 	bool answered;
 
 	*slots = 0;
+	if (__atomic_load_n(&engine_on, __ATOMIC_SEQ_CST)) {
+		static uint8_t whole[3 + FT5X06_CONTACTS * FT5X06_SLOT_BYTES];
+
+		if (!engine_read(FT5X06_REG_MODE, whole, 3 + contacts * FT5X06_SLOT_BYTES)) {
+			return false;
+		}
+		*status = whole[2];
+		*slots = ft5x06_slots(whole[2], fingers_down(), contacts);
+		memcpy(points, whole + 3, contacts * FT5X06_SLOT_BYTES);
+		return true;
+	}
 	if (!bus_take()) {
 		return false;
 	}
-	answered = read_from(FT5X06_REG_STATUS);
+	answered = read_from(FT5X06_REG_MODE);
 	if (answered) {
 		unsigned bytes;
 		uint8_t byte = 0;
+
+		/* (from the first register on, as the vendor's driver: the two before the status are not looked at) */
+		(void)i2c_gpio_read(&i2c_bus, true);
+		(void)i2c_gpio_read(&i2c_bus, true);
 
 		for (int bit = 7; bit >= 0; bit--) {
 			byte = (uint8_t)(byte << 1 | i2c_gpio_bit(&i2c_bus, true));
 		}
 		*status = byte;
 		*slots = ft5x06_slots(byte, fingers_down(), contacts);
-		bytes = *slots * FT5X06_SLOT_BYTES;
+		/* (all of it, whatever the status says: the chip takes a report read in part for one not read) */
+		bytes = contacts * FT5X06_SLOT_BYTES;
 		i2c_gpio_bit(&i2c_bus, bytes == 0);     /* acknowledged if slots are to follow */
 		for (unsigned i = 0; i < bytes; i++) {
 			points[i] = i2c_gpio_read(&i2c_bus, i + 1 < bytes);
@@ -341,7 +448,7 @@ report_read(uint8_t *status, uint8_t *points, unsigned *slots)
 
 static uint32_t flip, trace;
 static uint32_t panel_x, panel_y;       /* the largest coordinates: the board's */
-static struct { uint32_t looks, reports, bad, reads_failed, positions; } seen;
+static struct { uint32_t looks, reports, bad, reads_failed, positions, empty, downs, stuck, moves, read_us, longest_us, passed, edges; } seen;
 
 static void
 report(const struct ft5x06_frame *frame)
@@ -365,18 +472,20 @@ report(const struct ft5x06_frame *frame)
 			y = 65535 - y;
 		}
 		if (!contact[id].down) {
-			if (trace && seen.positions < 40) {
+			if (trace && seen.downs++ < 200) {
 				say("ft5x06: finger %u down at %u, %u (of %u x %u)\n", id, frame->x[id], frame->y[id], panel_x, panel_y);
 			}
 			darwin_touch_post(DARWIN_TOUCH_DOWN, id, x, y);
 		} else if (contact[id].x != x || contact[id].y != y) {
 			darwin_touch_post(DARWIN_TOUCH_MOVE, id, x, y);
+			seen.moves++;
 		}
 		contact[id].down = true;
 		contact[id].x = x;
 		contact[id].y = y;
 		seen.positions++;
 	}
+	reader_look();
 }
 
 /* every finger that is down, lifted */
@@ -520,6 +629,101 @@ identify(unsigned tries)
 	return true;
 }
 
+static bool
+engine_branch(vm_offset_t gcc, uint32_t cbcr)
+{
+	for (unsigned i = 0; i < 100; i++) {
+		if (darwin_cc_cbcr_ready(rd(gcc + cbcr))) {
+			return true;
+		}
+		sleep_us(10);
+	}
+	say("ft5x06: the engine's clock %#x stays off (%#x): the bus by hand\n", cbcr, rd(gcc + cbcr));
+	return false;
+}
+
+/* The serial engine taken for the bus, once 63 registers read by it are what they are by hand */
+static void
+engine_up(void)
+{
+	static uint8_t by_hand[63], by_engine[63];
+	uint32_t wanted = 1;
+	unsigned differ = 0;
+	const char *wrong;
+	vm_offset_t gcc;
+
+	PE_parse_boot_argn("touch_engine", &wanted, sizeof(wanted));
+	if (!wanted || TLMM_PHYS != 0x00500000 || PIN_SDA != 6 || PIN_SCL != 7 || !regs_read(0x80, by_hand, sizeof(by_hand))) {
+		return;
+	}
+	gcc = ml_io_map(darwin_board()->clocks.gcc, 0x1f0000UL);
+	engine.se.base = ml_io_map(ENGINE_PHYS, GENI_SE_SIZE);
+	if (gcc == 0 || engine.se.base == 0) {
+		return;
+	}
+	wr(gcc + ENGINE_GCC_VOTE, rd(gcc + ENGINE_GCC_VOTE) | ENGINE_VOTES);
+	if (!engine_branch(gcc, ENGINE_CBCR_M_AHB) || !engine_branch(gcc, ENGINE_CBCR_S_AHB)) {
+		return;
+	}
+	say("ft5x06: the engine's RCG as found: cmd %#x cfg %#x, presets %#x, branch %#x\n", rd(gcc + ENGINE_RCG), rd(gcc + ENGINE_RCG + 4),
+	    rd(gcc + ENGINE_RCG + 0x14), rd(gcc + ENGINE_CBCR));
+	if (rd(gcc + ENGINE_RCG + 0x14) & 1) {
+		/* (the engine chooses among preset rates itself: the one that is the crystal, undivided) */
+		unsigned preset;
+
+		for (preset = 0; preset < 8; preset++) {
+			const uint32_t cfg = rd(gcc + ENGINE_RCG + 0x1c + 4 * preset);
+
+			say("ft5x06: preset %u: %#x, m %#x n %#x\n", preset, cfg, rd(gcc + ENGINE_RCG + 0x5c + 4 * preset),
+			    rd(gcc + ENGINE_RCG + 0x9c + 4 * preset));
+			if ((cfg & 0x371f) <= 1) {      /* source 0, no M/N, no divider */
+				break;
+			}
+		}
+		if (preset == 8) {
+			say("ft5x06: none of its presets is the crystal's: the bus by hand\n");
+			return;
+		}
+		engine.clock_select = preset;
+	} else {
+		wr(gcc + ENGINE_RCG + 4, 0);    /* the crystal, undivided, no M/N */
+		wr(gcc + ENGINE_RCG, rd(gcc + ENGINE_RCG) | 1);
+		for (unsigned i = 0; i < 100 && (rd(gcc + ENGINE_RCG) & 1); i++) {
+			sleep_us(10);
+		}
+		if (rd(gcc + ENGINE_RCG) & 1) {
+			say("ft5x06: the engine's clock does not take its rate: the bus by hand\n");
+			return;
+		}
+	}
+	if (!engine_branch(gcc, ENGINE_CBCR)) {
+		return;
+	}
+	wrong = darwin_geni_i2c_setup(&engine, 400000);
+	if (wrong != NULL) {
+		say("ft5x06: %s: the bus by hand\n", wrong);
+		return;
+	}
+	gpio_configure(PIN_SDA, 1, PULL_NONE, 2, false);
+	gpio_configure(PIN_SCL, 1, PULL_NONE, 2, false);
+	__atomic_store_n(&engine_on, true, __ATOMIC_SEQ_CST);
+	if (!regs_read(0x80, by_engine, sizeof(by_engine))) {
+		say("ft5x06: the engine reads nothing: the bus by hand\n");
+		engine_down();
+		return;
+	}
+	for (unsigned i = 0; i < sizeof(by_hand); i++) {
+		differ += by_hand[i] != by_engine[i];
+	}
+	say("ft5x06: 63 registers by the serial engine and by hand: %u differ; identity 0x%02x and 0x%02x\n", differ, by_engine[0x23], by_hand[0x23]);
+	if (differ > 4 || by_engine[0x23] != by_hand[0x23]) {
+		say("ft5x06: the bus by hand\n");
+		engine_down();
+		return;
+	}
+	say("ft5x06: the bus is the serial engine's: %u kHz, FIFOs of %u and %u words\n", 400, engine.se.tx_depth, engine.se.rx_depth);
+}
+
 static uint32_t steps = 5;              /* ft5x06_steps=N */
 
 /* Steps 1 to 4 (this file's head): the chip ready to be read, not there (for a reason said), or the steps asked for made. */
@@ -619,42 +823,76 @@ heard(uint64_t now)
 	}
 }
 
+/* The interrupt line's falling edges latched in the pin controller, no interrupt taken: the chip's pulse may be shorter than our looks are apart. */
+static void
+line_latch(void)
+{
+	const uint32_t cfg = rd(GPIO_INTR_CFG(PIN_INT));
+
+	wr(GPIO_INTR_CFG(PIN_INT), (cfg & ~(INTR_ENABLE | INTR_DETECTION_MASK)) | INTR_DETECTION(2) | INTR_POLARITY | INTR_RAW_STATUS_EN);
+	wr(GPIO_INTR_STATUS(PIN_INT), 0);
+	say("ft5x06: the line's falling edges latched (set-up %#x, was %#x)\n", rd(GPIO_INTR_CFG(PIN_INT)), cfg);
+}
+
+#define DOWN_LATE_US    12000           /* with a finger down, asked so long after the last report whatever the line says */
+#define IDLE_LATE_US    100000          /* and with none */
+#define IDLE_SURE_US    1000000         /* and with none, the line known to say it (a report takes 8 ms of a core going round, 9 % of one at 100 ms) */
+
 /* One look at the chip; false: it is given up. */
 static bool
-poll_once(unsigned tick)
+poll_once(void)
 {
+	static struct ft5x06_frame still;
+	static uint64_t still_since, line_last, read_last, said_last, down_since;
+	static unsigned empties;
+	static bool stuck;
 	uint8_t status = 0, points[FT5X06_CONTACTS * FT5X06_SLOT_BYTES];
 	struct ft5x06_frame frame;
 	unsigned slots = 0;
-	/* (the line may only pulse for a report, and a board may have it wrong: asked now and then whatever it says) */
-	bool pending = !gpio_get(PIN_INT), down = fingers_down() != 0, got;
-	uint64_t now;
+	const bool edge = (rd(GPIO_INTR_STATUS(PIN_INT)) & 1) != 0, down = fingers_down() != 0;
+	uint64_t now = now_us(), began = now;
+	bool got;
 
-	if (!pending && !down && tick % IDLE_LOOKS != 0) {
+	if (said_last == 0) {
+		said_last = now;
+	}
+	if (now - said_last >= 30 * 1000000ull) {
+		say("ft5x06: %u downs, %u moves, %u taken as gone, %u lone empty reports passed over; %u reads (%u on an edge, %u failed, "
+		    "%u unbelievable), %u ms in all, the longest %u us\n", seen.downs, seen.moves, seen.stuck, seen.passed, seen.looks,
+		    seen.edges, seen.reads_failed, seen.bad, seen.read_us / 1000, seen.longest_us);
+		seen.read_us = seen.longest_us = 0;
+		said_last = now;
+	}
+	if (edge) {
+		wr(GPIO_INTR_STATUS(PIN_INT), 0);       /* (before the report is read: the next one's edge is kept) */
+		line_last = now;
+		seen.edges++;
+	} else if (now - read_last < (down ? DOWN_LATE_US : seen.edges != 0 ? IDLE_SURE_US : IDLE_LATE_US)) {
 		return true;
 	}
 	seen.looks++;
 	got = report_read(&status, points, &slots);
 	now = now_us();
-	if (got && ft5x06_decode(status, points, slots, contacts, panel_x, panel_y, &frame)) {
-		heard(now);
-		seen.reports++;
-		report(&frame);
-	} else {
+	read_last = now;
+	seen.read_us += (uint32_t)(now - began);
+	seen.longest_us = MAX(seen.longest_us, (uint32_t)(now - began));
+	if (got && status == 0xff) {
+		status = 0;             /* no finger, as the FT5452 of sapphire says it */
+		slots = 0;
+	}
+	if (!got || !ft5x06_decode(status, points, slots, contacts, panel_x, panel_y, &frame)) {
 		seen.bad++;
 		seen.reads_failed += !got;
 		trouble.last_failure_us = now;
-		if (seen.bad <= 4) {
+		if (seen.bad <= 20) {
 			if (got) {
 				say("ft5x06: a report that cannot be one: status 0x%02x, %u slots, the first %02x %02x %02x %02x\n", status,
-				    slots, slots ? points[0] : 0, slots ? points[1] : 0, slots ? points[2] : 0, slots ? points[3] : 0);
+				    slots, points[0], points[1], points[2], points[3]);
 			} else {
 				say("ft5x06: a report not read: %s\n", failed);
 			}
 		}
 		if (down && now - trouble.last_good_us >= LIFT_US) {
-			say("ft5x06: nothing believable for %u ms with a finger down: lifted\n",
-			    (unsigned)((now - trouble.last_good_us) / 1000));
 			release();
 		}
 		if (++trouble.failures >= TROUBLE_LOOKS) {
@@ -670,12 +908,41 @@ poll_once(unsigned tick)
 			}
 			trouble.failures = 0;
 		}
+		return true;
 	}
-	if (tick % (60 * 1000 / POLL_MS) == 0) {
-		say("ft5x06: so far %u reports in %u looks (%u without one, %u reads failed), %u finger positions; the interrupt "
-		    "line reads %s\n", seen.reports, seen.looks, seen.bad, seen.reads_failed, seen.positions,
-		    gpio_get(PIN_INT) ? "high" : "low");
+	heard(now);
+	seen.reports++;
+	if (frame.active == 0 && down && ++empties < 2) {
+		seen.passed++;          /* (a report caught while the chip was at it: the next one says) */
+		return true;
 	}
+	if (frame.active != 0) {
+		empties = 0;
+	}
+	if (memcmp(&frame, &still, sizeof(frame)) != 0) {
+		still = frame;
+		still_since = now;
+		stuck = false;
+	} else if (stuck) {
+		return true;            /* the report of a finger that has gone, again */
+	} else if (frame.active != 0 && ((now - still_since >= 50000 && now - line_last >= 50000) ||
+	    now - still_since >= 6 * 1000000ull)) {
+		stuck = true;
+		seen.stuck++;
+		if (trace && seen.downs < 200) {
+			say("ft5x06: one report for %u ms, the line quiet for %u: fingers 0x%x taken as gone\n",
+			    (unsigned)((now - still_since) / 1000), (unsigned)((now - line_last) / 1000), frame.active);
+		}
+		release();
+		return true;
+	}
+	if (!down && frame.active != 0) {
+		down_since = now;
+	} else if (down && frame.active == 0 && trace && seen.downs < 200) {
+		say("ft5x06: lifted after %u ms at %u, %u\n", (unsigned)((now - down_since) / 1000), contact[0].x * panel_x / 65535,
+		    contact[0].y * panel_y / 65535);
+	}
+	report(&frame);
 	return true;
 }
 
@@ -684,7 +951,8 @@ ft5x06_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	enum bring_up made;
 
-	tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
+	/* an analog supply's switch past pin 255 is in a further tile of the pin controller (SM6225: east, 2048 on): mapped too */
+	tlmm = ml_io_map(TLMM_PHYS, HAS_AVDD && PIN_AVDD >= 256 ? ((vm_size_t)PIN_AVDD + 1) * 0x1000UL : TLMM_SIZE);
 	if (tlmm == 0) {
 		say("ft5x06: the pins could not be mapped\n");
 		thread_terminate(current_thread());
@@ -718,8 +986,13 @@ ft5x06_thread(__unused void *parameter, __unused wait_result_t result)
 	say("ft5x06: step 5: touch screen ready, %u x %u, %u fingers; the interrupt line (gpio%u) is looked at every %u ms\n", panel_x,
 	    panel_y, contacts, PIN_INT, POLL_MS);
 	trouble.last_good_us = now_us();
-	for (unsigned tick = 1; begin(); tick++) {
-		if (!poll_once(tick)) {
+	line_latch();
+	if (begin()) {
+		engine_up();
+		done();
+	}
+	while (begin()) {
+		if (!poll_once()) {
 			release();
 			say("ft5x06: stopped: the chip does not come back\n");
 			power_off();
@@ -727,7 +1000,7 @@ ft5x06_thread(__unused void *parameter, __unused wait_result_t result)
 			break;
 		}
 		done();
-		wait_ms(POLL_MS);
+		wait_ms(fingers_down() != 0 ? 1 : 4);
 	}
 	/* (or the run's end has the chip: darwin_ft5x06_quiesce() powers it off) */
 	thread_terminate(current_thread());
@@ -815,6 +1088,7 @@ darwin_ft5x06_quiesce(void)
 	if (tlmm == 0) {
 		return;                         /* (the thread never came as far as the pins) */
 	}
+	engine_down();
 	if (__atomic_load_n(&on_bus, __ATOMIC_SEQ_CST)) {
 		/* the thread stopped in the middle of a transaction, or of taking the pins: ended, the pins as the run found them */
 		i2c_gpio_stop(&i2c_bus);

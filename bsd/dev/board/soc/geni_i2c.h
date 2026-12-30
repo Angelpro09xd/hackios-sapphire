@@ -65,6 +65,7 @@ struct darwin_geni_i2c {
 	unsigned        clock_select;   /* ... number so many */
 	const struct darwin_geni_i2c_timing *timing;    /* (darwin_geni_i2c_setup()) */
 	uint32_t        found_scl;      /* SCL_COUNTERS as it was */
+	bool            sleeps;         /* a driver's own thread: it sleeps while the engine works, and does not spin */
 };
 
 /* one message: `length' bytes to or from the device at `addr' (7 bits) */
@@ -188,8 +189,16 @@ darwin_geni_i2c_one(struct darwin_geni_i2c *i2c, const struct darwin_geni_i2c_ms
 			wrong = GENI_I2C_SAYS_TIMEOUT;
 			break;
 		}
-		spin_us(10);
-		waited += 10;
+		if (i2c->sleeps) {
+			/* (what the message takes on the bus, and then a little at a time) */
+			uint32_t pause = waited == 0 ? (uint32_t)(((uint64_t)m->length + 1) * 9 * 1000000 / i2c->timing->bus_hz) : 50;
+
+			sleep_us(pause);
+			waited += pause;
+		} else {
+			spin_us(10);
+			waited += 10;
+		}
 	}
 	darwin_say("geni-i2c: %s: %s 0x%02x, %u of %u bytes: %s\n", se->name, m->read ? "reading from" : "writing to", m->addr,
 	    m->read ? got : put, m->length, wrong);

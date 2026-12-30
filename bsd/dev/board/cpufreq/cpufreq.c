@@ -106,6 +106,10 @@ loop_speed(void)
 static int
 domain_of(uint32_t phys_id)
 {
+	/* (the SM6225's cores are cluster << 8 | core in it, four and four: 0 to 3 the A53s, 0x100 to 0x103 the A73s) */
+	if (darwin_board() != NULL && strcmp(darwin_board()->soc, "sm6225") == 0) {
+		return darwin_board_cpu_group_of(((phys_id >> 8) & 0xff) * 4 + (phys_id & 0xff));
+	}
 	return darwin_board_cpu_group_of((phys_id >> 8) & 0xff);
 }
 
@@ -513,6 +517,32 @@ SYSCTL_UINT(_kern_darwin, OID_AUTO, gov_hint_pct, CTLFLAG_RW | CTLFLAG_LOCKED, &
 static uint32_t gov_frame_pct = GOV_FRAME_PCT;         /* (boot-arg gov_frame_pct=N, sysctl kern.darwin.gov_frame_pct) */
 SYSCTL_UINT(_kern_darwin, OID_AUTO, gov_frame_pct, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_frame_pct, 0,
     "the governed groups' floor while frames follow one another with no finger on the screen, in % of their top speed");
+/* the interface first (osfmk/arm64/ui_first.c): who prefers which cores while a finger moves something */
+extern uint32_t ui_first, ui_first_apps, ui_first_daemons, ui_first_ms, ui_first_passes, ui_first_away, ui_first_us, ui_first_touches;
+extern void ui_first_touched(void), ui_first_start(void);
+extern int ui_first_report(char *out, size_t room);
+SYSCTL_UINT(_kern, OID_AUTO, ui_first, CTLFLAG_RW | CTLFLAG_LOCKED, &ui_first, 0, "");
+SYSCTL_UINT(_kern, OID_AUTO, ui_first_apps, CTLFLAG_RW | CTLFLAG_LOCKED, &ui_first_apps, 0, "");
+SYSCTL_UINT(_kern, OID_AUTO, ui_first_daemons, CTLFLAG_RW | CTLFLAG_LOCKED, &ui_first_daemons, 0, "");
+SYSCTL_UINT(_kern, OID_AUTO, ui_first_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &ui_first_ms, 0, "");
+SYSCTL_UINT(_kern, OID_AUTO, ui_first_passes, CTLFLAG_RD | CTLFLAG_LOCKED, &ui_first_passes, 0, "");
+SYSCTL_UINT(_kern, OID_AUTO, ui_first_away, CTLFLAG_RD | CTLFLAG_LOCKED, &ui_first_away, 0, "");
+SYSCTL_UINT(_kern, OID_AUTO, ui_first_us, CTLFLAG_RD | CTLFLAG_LOCKED, &ui_first_us, 0, "");
+SYSCTL_UINT(_kern, OID_AUTO, ui_first_touches, CTLFLAG_RD | CTLFLAG_LOCKED, &ui_first_touches, 0, "");
+static int
+ui_first_who SYSCTL_HANDLER_ARGS
+{
+	size_t room = 24576;
+	char *text = kalloc_data(room, Z_WAITOK | Z_ZERO);
+	int error = ENOMEM;
+
+	if (text != NULL) {
+		error = SYSCTL_OUT(req, text, (size_t)ui_first_report(text, room) + 1);
+		kfree_data(text, room);
+	}
+	return error;
+}
+SYSCTL_PROC(_kern, OID_AUTO, ui_first_who, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, ui_first_who, "A", "");
 static uint64_t gov_hint_at;            /* mach_absolute_time() of the last touch */
 static uint64_t gov_frame_at;           /* ... of the last frame, and of the last that came soon after another */
 static uint64_t gov_frames_at;
@@ -641,6 +671,7 @@ void
 darwin_cpufreq_hint(void)
 {
 	os_atomic_store(&gov_hint_at, mach_absolute_time(), relaxed);
+	ui_first_touched();
 }
 
 /* When that last was (0: not yet), for the display's driver, which refreshes faster under a finger. */
@@ -741,6 +772,12 @@ gov_quiesce(void)
 	gov_on = false;
 }
 
+/* sysctl kern.cpu_park: 1, the small cores parked while the big ones have room and whenever a finger is on the screen; 2, the
+ * first alone; 0: never, as it is here: four Cortex-A73 are not enough for SpringBoard, the app closing and the window server at
+ * once (an ordinary thread woken over 9 ms late 41 to 53 times in 5 s of applications opened and closed; never parked, 5 to 8) */
+static unsigned int cpu_park = 0;
+SYSCTL_UINT(_kern, OID_AUTO, cpu_park, CTLFLAG_RW | CTLFLAG_LOCKED, &cpu_park, 0, "");
+
 static void
 park_thread(void *arg __unused, wait_result_t wr __unused)
 {
@@ -793,7 +830,13 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 		}
 		if (!parking) {
 			/* (no parking: the governor alone) */
-		} else if (gov_moves && park_moving != 0) {
+		} else if (cpu_park == 0) {
+			if (parked) {
+				sched_perfcontrol_update_recommended_cores(all);
+				parked = false;
+				park_stat.unparked++;
+			}
+		} else if (gov_moves && park_moving != 0 && cpu_park == 1) {
 			if (!parked) {
 				sched_perfcontrol_update_recommended_cores(big);
 				parked = true;
@@ -855,6 +898,7 @@ park_start(void)
 
 	PE_parse_boot_argn("park_small", &on, sizeof(on));
 	park_wanted = on != 0;
+	PE_parse_boot_argn("cpu_park", &cpu_park, sizeof(cpu_park));
 	PE_parse_boot_argn("park_moving", &park_moving, sizeof(park_moving));
 	if ((park_wanted || gov_on) && kernel_thread_start(park_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
@@ -878,6 +922,7 @@ darwin_cpufreq_init(void)
 	uint32_t enabled = 0, cores[CPUFREQ_GROUPS] = { 0 }, before, here;
 
 	darwin_cpuload_start();
+	ui_first_start();
 	PE_parse_boot_argn("cpufreq", &enabled, sizeof(enabled));
 	if (CONFIG_QCOM_DDR_VOTE) {
 		darwin_ddr_init(enabled != 0);  /* (the memory first, as before: bsd/dev/board/cpufreq/ddr.c) */

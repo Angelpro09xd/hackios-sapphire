@@ -143,7 +143,34 @@ diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
 diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
 --- a/osfmk/vm/vm_fault.c
 +++ b/osfmk/vm/vm_fault.c
-@@ -9570,6 +9570,13 @@ is_page_wired(vm_page_t page)
+@@ -8901,6 +8901,9 @@ vm_page_validate_cs_fast(
+ 	return FALSE;
+ }
+ 
++extern void darwin_objc_pair_fix(uint8_t *page, size_t size);
++extern int vnode_isdyldsharedcache(struct vnode *vp);
++
+ void
+ vm_page_validate_cs_mapped_slow(
+ 	vm_page_t       page,
+@@ -8949,6 +8952,16 @@ vm_page_validate_cs_mapped_slow(
+ 	page->vmp_cs_tainted |= tainted;
+ 	page->vmp_cs_nx |= nx;
+ 
++	/*
++	 * darwin: the shared cache's code, once its hash is found right and before anybody runs it (the page is busy, and
++	 * has no mapping yet): objc_msgSend's read of a pair, which a processor without LSE2 may tear (arm64/a64emu.c).
++	 * Before the check the page would not be the signed one, and whoever used it would lose its CS_VALID.
++	 */
++	if (page->vmp_cs_validated == VMP_CS_ALL_TRUE && page->vmp_cs_tainted == VMP_CS_ALL_FALSE &&
++	    vnode != NULL && vnode_isdyldsharedcache(vnode)) {
++		darwin_objc_pair_fix((uint8_t *)phystokv(ptoa(VM_PAGE_GET_PHYS_PAGE(page))), PAGE_SIZE);
++	}
++
+ #if CHECK_CS_VALIDATION_BITMAP
+ 	if (page->vmp_cs_validated == VMP_CS_ALL_TRUE &&
+ 	    page->vmp_cs_tainted == VMP_CS_ALL_FALSE) {
+@@ -9570,6 +9583,13 @@ is_page_wired(vm_page_t page)
  kern_return_t
  revalidate_text_page(task_t task, vm_map_offset_t code_addr)
  {
@@ -188,6 +215,68 @@ diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
 +	*shared_mb = (uint32_t)(used[1] >> 20);
 +	*of_mb = (uint32_t)(kmem_range_id_size(KMEM_RANGE_ID_DATA_PRIVATE) >> 20);
 +}
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -13642,6 +13642,33 @@ vm_map_region_recurse_64(
+ 	return KERN_SUCCESS;
+ }
+ 
++/* sapphire: the protection and the tag of the entry at the address and nothing else: vm_map_region()'s extended information
++ * goes through the region's pages one by one (osfmk/arm64/a64emu.c asks for each word of JavaScriptCore's code) */
++bool darwin_map_region_tag(vm_map_t map, vm_map_offset_t address, vm_prot_t *protection, unsigned *tag);
++bool
++darwin_map_region_tag(vm_map_t map, vm_map_offset_t address, vm_prot_t *protection, unsigned *tag)
++{
++	struct vm_map_entry     fake;
++	vm_map_entry_t          entry;
++	kern_return_t           resolve_kr;
++	bool                    here;
++	VM_MAP_FIND_LOCK_CTX_DECLARE(ctx);
++
++	vmlp_api_start(VM_MAP_REGION);
++	entry = vm_map_region_resolve_entry(ctx, &map, vm_map_trunc_page(address, vm_map_page_mask(map)),
++	    VMRL_SH_NO_MIN_MAX_CHECK | VMRL_SH_NO_DESCEND_TRANSPARENT, &fake, &resolve_kr);
++	if (entry == VM_MAP_ENTRY_NULL) {
++		vmlp_api_end(VM_MAP_REGION, resolve_kr);
++		return false;
++	}
++	here = entry->vme_start <= address;             /* (or the next one: above it, a hole) */
++	*protection = entry->protection;
++	*tag = VME_ALIAS(entry);
++	vm_map_region_resolve_done(ctx, &map, resolve_kr);
++	vmlp_api_end(VM_MAP_REGION, KERN_SUCCESS);
++	return here;
++}
++
+ /*!
+  * vm_map_region:
+  *
+@@ -14585,6 +14612,8 @@ vm_behavior_set_zero_wired_pages_preflight(
+  *	how pagein operations resulting from faults on the map will be
+  *	clustered.
+  */
++static TUNABLE(uint32_t, madv_reuse, "madv_reuse", 0);
++
+ kern_return_t
+ vm_map_behavior_set(
+ 	vm_map_t        map,
+@@ -14682,11 +14711,13 @@ vm_map_behavior_set(
+ 		break;
+ 
+ 	case VM_BEHAVIOR_REUSABLE:
+-		kr = vm_map_reusable_pages(map, start, end);
++		/* (sapphire: the pages kept unless boot-arg madv_reuse=1 -- under the GSI giving them up is a flush and,
++		 * when they are taken again, a signal a page) */
++		kr = madv_reuse ? vm_map_reusable_pages(map, start, end) : KERN_SUCCESS;
+ 		break;
+ 
+ 	case VM_BEHAVIOR_REUSE:
+-		kr = vm_map_reuse_pages(map, start, end);
++		kr = madv_reuse ? vm_map_reuse_pages(map, start, end) : KERN_SUCCESS;
+ 		break;
+ 
+ 	case VM_BEHAVIOR_CAN_REUSE:
 diff --git a/osfmk/vm/vm_object.c b/osfmk/vm/vm_object.c
 --- a/osfmk/vm/vm_object.c
 +++ b/osfmk/vm/vm_object.c
@@ -270,10 +359,123 @@ diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
 diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
 --- a/osfmk/vm/vm_shared_region.c
 +++ b/osfmk/vm/vm_shared_region.c
-@@ -1937,6 +1937,10 @@ vm_shared_region_map_file_final(
+@@ -1937,6 +1937,123 @@ vm_shared_region_map_file_final(
  	mach_vm_offset_t   sfm_min_address,
  	mach_vm_offset_t   sfm_max_address);
  
++#if !DARWIN_GSI && defined(DARWIN_ARMV80)
++#include <arm64/a64tramp.h>
++#include <vm/vm_page_internal.h>
++
++struct darwin_a64tramp_hole darwin_a64tramp_hole[DARWIN_A64TRAMP_HOLES];
++uint32_t _Atomic darwin_a64tramp_holes;
++uint64_t darwin_a64tramp_first, darwin_a64tramp_last;
++
++/*
++ * The holes between the cache's mappings (each subcache of code is followed by a few MB nothing maps): memory of the
++ * kernel's in each, for the trampolines; executable where the processes have it, written where the kernel has it.
++ */
++static void
++darwin_a64tramp_region_mapped(mach_vm_offset_t sr_base, vm_map_t sr_map, int nfiles, struct _sr_file_mappings *files)
++{
++	uint64_t start[256], end[256], reached;
++	unsigned n = 0;
++	uint32_t made = os_atomic_load(&darwin_a64tramp_holes, relaxed), before = made;
++
++	for (int f = 0; f < nfiles; f++) {
++		for (uint32_t m = 0; m < files[f].mappings_count && n < 256; m++) {
++			const uint64_t b = files[f].mappings[m].sms_address, e = b + files[f].mappings[m].sms_size;
++			unsigned i = n++;
++
++			for (; i > 0 && start[i - 1] > b; i--) {
++				start[i] = start[i - 1];
++				end[i] = end[i - 1];
++			}
++			start[i] = b;
++			end[i] = e;
++		}
++	}
++	if (n == 0) {
++		return;
++	}
++	reached = end[0];
++	for (unsigned i = 1; i < n && made < DARWIN_A64TRAMP_HOLES; i++) {
++		const uint64_t mask = VM_MAP_PAGE_MASK(sr_map) | PAGE_MASK;
++		const uint64_t hs = (reached + mask) & ~mask, he = start[i] & ~mask;
++
++		if (start[i] > reached && he >= hs + (256u << 10)) {
++			vm_map_size_t size = MIN(he - hs, (uint64_t)DARWIN_A64TRAMP_SIZE);
++			vm_object_t object = vm_object_allocate(size, kernel_map->serial_id);
++			vm_map_offset_t kaddr = 0, target = (vm_map_offset_t)(hs - sr_base);
++			vm_map_kernel_flags_t vmk_flags = VM_MAP_KERNEL_FLAGS_ANYWHERE();
++			kern_return_t kr;
++			bool known = false;
++
++			for (uint32_t h = 0; h < made; h++) {
++				known |= darwin_a64tramp_hole[h].start == hs;
++			}
++			if (known || object == VM_OBJECT_NULL) {
++				if (object != VM_OBJECT_NULL) {
++					vm_object_deallocate(object);
++				}
++				reached = MAX(reached, end[i]);
++				continue;
++			}
++			vmk_flags.vmkf_no_copy_on_read = 1;
++			vmk_flags.vmkf_range_id = KMEM_RANGE_ID_DATA_SHARED;
++			kr = vm_map_enter(kernel_map, &kaddr, size, 0, vmk_flags, object, 0, FALSE,
++			    VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE);
++			if (kr != KERN_SUCCESS) {
++				vm_object_deallocate(object);
++				printf("a64tramp: no room in the kernel for a hole's memory (%d)\n", kr);
++				break;
++			}
++			kr = vm_map_wire_kernel(kernel_map, kaddr, kaddr + size, VM_PROT_READ | VM_PROT_WRITE, VM_KERN_MEMORY_OSFMK, FALSE);
++			if (kr != KERN_SUCCESS) {
++				printf("a64tramp: a hole's memory could not be wired (%d)\n", kr);
++				break;
++			}
++			bzero((void *)kaddr, size);
++			/* (the pages are the kernel's own code: nothing to check them against) */
++			vm_object_lock(object);
++			for (vm_object_offset_t off = 0; off < size; off += PAGE_SIZE) {
++				vm_page_t page = vm_page_lookup(object, off);
++
++				if (page != VM_PAGE_NULL) {
++					page->vmp_cs_validated = VMP_CS_ALL_TRUE;
++					page->vmp_wpmapped = FALSE;     /* (the kernel's own wired mapping writes it: as vm_map_sign()) */
++					SET_PAGE_DIRTY(page, FALSE);
++				}
++			}
++			vm_object_unlock(object);
++			vm_object_reference(object);
++			vmk_flags = VM_MAP_KERNEL_FLAGS_FIXED();
++			vmk_flags.vmkf_no_copy_on_read = 1;
++			kr = vm_map_enter(sr_map, &target, size, 0, vmk_flags, object, 0, FALSE,
++			    VM_PROT_READ | VM_PROT_EXECUTE, VM_PROT_READ | VM_PROT_EXECUTE, VM_INHERIT_DEFAULT);
++			if (kr != KERN_SUCCESS) {
++				vm_object_deallocate(object);
++				printf("a64tramp: the hole at 0x%llx could not be mapped in the region (%d)\n", hs, kr);
++				reached = MAX(reached, end[i]);
++				continue;
++			}
++			darwin_a64tramp_hole[made] = (struct darwin_a64tramp_hole){ .start = hs, .end = hs + size, .kva = kaddr };
++			made++;
++		}
++		reached = MAX(reached, end[i]);
++	}
++	if (darwin_a64tramp_first == 0 || start[0] < darwin_a64tramp_first) {
++		darwin_a64tramp_first = start[0];
++	}
++	if (reached > darwin_a64tramp_last) {
++		darwin_a64tramp_last = reached;
++	}
++	os_atomic_store(&darwin_a64tramp_holes, made, release);
++	printf("a64tramp: a shared region at 0x%llx..0x%llx: %u holes for trampolines (%u in all, %u KB each at most)\n",
++	    start[0], reached, made - before, made, DARWIN_A64TRAMP_SIZE >> 10);
++}
++#endif /* !DARWIN_GSI && DARWIN_ARMV80 */
++
 +#if DARWIN_GSI
 +extern void gsi_lse_region_mapped(vm_map_t config_map, vm_map_t sr_map, int nfiles, struct _sr_file_mappings *files);
 +#endif /* DARWIN_GSI */
@@ -281,7 +483,7 @@ diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
  /*
   * Establish some mappings of a file in the shared region.
   * This is used by "dyld" via the shared_region_map_np() system call
-@@ -2108,6 +2112,13 @@ done:
+@@ -2108,6 +2225,16 @@ done:
  	}
  
  	if (kr == KERN_SUCCESS) {
@@ -292,10 +494,13 @@ diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
 +		 */
 +		gsi_lse_region_mapped(shared_region->sr_config_map, sr_map, sr_file_mappings_count, sr_file_mappings);
 +#endif /* DARWIN_GSI */
++#if !DARWIN_GSI && defined(DARWIN_ARMV80)
++		darwin_a64tramp_region_mapped(shared_region->sr_base_address, sr_map, sr_file_mappings_count, sr_file_mappings);
++#endif
  		vm_map_deallocate(shared_region->sr_config_map);
  		shared_region->sr_config_map = VM_MAP_NULL;
  	}
-@@ -3331,7 +3342,7 @@ vm_shared_region_slide_page_v3(
+@@ -3331,7 +3458,7 @@ vm_shared_region_slide_page_v3(
  				discriminator = __builtin_ptrauth_blend_discriminator((void*)(((uintptr_t)uservaddr) + pageOffset), discriminator);
  			}
  
@@ -304,7 +509,7 @@ diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
  #if CONFIG_SPTM
  				pmap_batch_sign_user_ptr(rebaseLocation, (void *)value, key, discriminator, jop_key);
  #else /* CONFIG_SPTM */
-@@ -3345,6 +3356,9 @@ vm_shared_region_slide_page_v3(
+@@ -3345,6 +3472,9 @@ vm_shared_region_slide_page_v3(
  			} else {
  				memcpy(rebaseLocation, &value, sizeof(value));
  			}
@@ -314,7 +519,7 @@ diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
  #endif /* __has_feature(ptrauth_calls) */
  		} else {
  			// The new value for a rebase is the low 51-bits of the threaded value plus the slide.
-@@ -3550,7 +3564,7 @@ vm_shared_region_slide_page_v5(
+@@ -3550,7 +3680,7 @@ vm_shared_region_slide_page_v5(
  				discriminator = __builtin_ptrauth_blend_discriminator((void*)(((uintptr_t)uservaddr) + pageOffset), discriminator);
  			}
  
@@ -323,7 +528,7 @@ diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
  #if CONFIG_SPTM
  				pmap_batch_sign_user_ptr(rebaseLocation, (void *)value, key, discriminator, jop_key);
  #else /* CONFIG_SPTM */
-@@ -3564,6 +3578,9 @@ vm_shared_region_slide_page_v5(
+@@ -3564,6 +3694,9 @@ vm_shared_region_slide_page_v5(
  			} else {
  				memcpy(rebaseLocation, &value, sizeof(value));
  			}

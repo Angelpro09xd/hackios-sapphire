@@ -24,6 +24,7 @@ void MiniIOSurfaceStart(IOService * provider);
 void MiniIOMobileFramebufferStart(IOService * provider);
 void MiniIOAcceleratorStart(IOService * provider);   /* (by the framebuffer, once it is up) */
 void MiniAppleKeyStoreStart(void);
+void MiniCredentialManagerStart(void);
 void MiniIONetworkStackStart(void);
 void MiniFairPlayStart(void);
 void MiniIOHIDResourceStart(void);

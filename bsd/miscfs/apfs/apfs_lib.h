@@ -100,6 +100,7 @@ apfs_ticks(void)
  * every mount of this driver does -- cannot be written to at all, which is what it was
  * before this field existed.
  */
+struct apfs_wio;
 struct apfs_dev {
 	void     *ctx;
 	uint64_t  size;                 /* bytes, 0 if not known */
@@ -107,6 +108,8 @@ struct apfs_dev {
 	int     (*read_data)(void *ctx, uint64_t off, void *buf, size_t len);
 	int     (*write)(void *ctx, uint64_t off, const void *buf, size_t len);
 	int     (*flush)(void *ctx);    /* the device's write cache to its medium (NULL: nothing to do) */
+	/* whole blocks, each with its place, in any order among them (may be NULL; ENXIO: none written, one by one then) */
+	int     (*write_blocks)(void *ctx, uint32_t bs, const struct apfs_wio *v, uint32_t n);
 };
 
 /* A cached block's memory, given up while somebody may still be reading it (nx->retired) */

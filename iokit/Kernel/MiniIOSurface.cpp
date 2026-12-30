@@ -342,7 +342,7 @@ MiniIOLowMemory(vm_size_t bytes, IOOptionBits cache, uint64_t * phys, void ** ke
 		if (PE_parse_boot_argn("lowdma", &from, sizeof(from)) && PE_parse_boot_argn("lowdma_mb", &megabytes, sizeof(megabytes)) &&
 		    from != 0 && from + ((uint64_t) megabytes << 20) <= 0x100000000ULL) {
 			next = round_page_64(from);
-			end = trunc_page_64(from + ((uint64_t) megabytes << 20));
+			end = trunc_page_64(from + ((uint64_t) megabytes << 20)) - 0x4000;      /* (the last page: adreno_a610.c) */
 			if (darwin_normal_nc_hi == 0) {
 				darwin_normal_nc_lo = next;
 				darwin_normal_nc_hi = end;
@@ -515,11 +515,35 @@ MiniIOSurface::free(void)
 	OSIncrementAtomic(&gSurfacesFreed);
 }
 
+/*
+ * Boot-arg fb_ubwc=1 (the default): the window server's frames are drawn, read and shown compressed (UBWC), as Android's are: nearly
+ * every pass of a frame draws into the display's, and the GPU waits for the memory more than for anything else. The surface says it may
+ * be (the value "DarwinScanout"), the Metal plug-in lays it out so and says how ("DarwinTiled").
+ */
+static TUNABLE(uint32_t, gTiled, "fb_ubwc", 1);
+#define TILED_MORE      32768           /* what the flags take beside the rows */
+
+bool
+MiniIOSurfaceTiled(MiniIOSurface * s, uint64_t as)
+{
+	const uint64_t tiles = as & 0xffffff, pitch = as >> 24 & 0xffff, flags = as >> 40 & 0xffff;
+
+	if (!gTiled || s->scanoutPhys == 0) {
+		return false;
+	}
+	if (as != 0 && (pitch < (uint64_t) s->info.width * 4 || (tiles & 0xfff) != 0 || flags == 0 || (as >> 56) != 0 ||
+	    flags * ((s->info.height + 3) / 4) > tiles || tiles + pitch * ((s->info.height + 15) & ~15u) > s->info.allocSize)) {
+		return false;
+	}
+	s->tiledAs = as;
+	return true;
+}
+
 unsigned
 MiniIOSurfaceSetScanout(uint32_t width, uint32_t height)
 {
 	/* a frame's rows as the window server lays them out (64-byte aligned, as a rule; 256 here) and room to spare */
-	const vm_size_t bytes = PAGE_SIZE + round_page(((width * 4 + 255) & ~255u) * (vm_size_t) height + 65536);
+	const vm_size_t bytes = PAGE_SIZE + round_page(((width * 4 + 255) & ~255u) * (vm_size_t) height + 65536 + (gTiled ? 2 * TILED_MORE : 0));
 	unsigned made = 0;
 
 	if (gScanoutLock != NULL || width == 0 || height == 0) {
@@ -1038,6 +1062,9 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 					IOLog("MiniIOSurface: scanout: piece %u let go at last: given again\n", i);
 				}
 			}
+			if (gTiled) {
+				alloc += TILED_MORE;
+			}
 			/* (and the GPU's buffer of it runs four rows and a page past the surface: BoardGPU.cpp surfaceBuffer) */
 			const uint64_t room = (uint64_t) PAGE_SIZE + round_page_64(round_page_64(alloc) + 4 * (uint64_t) bpr) + PAGE_SIZE;
 
@@ -1185,6 +1212,15 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 
 		if (n != NULL) {
 			s->values->setObject("DarwinAskedPixelFormat", n);
+			n->release();
+			s->updateValuesState();
+		}
+	}
+	if (gTiled && s->scanoutPhys != 0 && s->values != NULL) {
+		OSNumber * n = OSNumber::withNumber(1, 32);
+
+		if (n != NULL) {
+			s->values->setObject("DarwinScanout", n);
 			n->release();
 			s->updateValuesState();
 		}

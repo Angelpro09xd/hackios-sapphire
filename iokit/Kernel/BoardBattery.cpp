@@ -69,6 +69,31 @@ OSDefineMetaClassAndStructors(DarwinBattery, IOPMPowerSource);
 
 static DarwinBattery * battery;
 
+/*
+ * The battery's pack, a service of its own on Apple's phones: dasd reads its temperature there (without it no background
+ * activity's temperature is known, and it says so several times a second while it looks at its activities) and powerd
+ * looks its packs up by number.
+ */
+class AppleSmartBatteryPack : public IOService
+{
+	OSDeclareDefaultStructors(AppleSmartBatteryPack);
+};
+
+OSDefineMetaClassAndStructors(AppleSmartBatteryPack, IOService);
+
+static AppleSmartBatteryPack * pack;
+
+static void
+put(OSDictionary * d, const char * key, long long value)
+{
+	OSNumber * n = OSNumber::withNumber((unsigned long long) value, 32);
+
+	if (d != NULL && n != NULL) {
+		d->setObject(key, n);
+	}
+	OSSafeReleaseNULL(n);
+}
+
 void
 DarwinBattery::number(const char * key, long long value)
 {
@@ -157,6 +182,32 @@ DarwinBattery::report(const struct darwin_battery_state * b)
 	setAmperage(b->current_ua / 1000);
 	number("InstantAmperage", b->current_ua / 1000);
 	number("Temperature", b->temperature_hundredths);
+	number("VirtualTemperature", b->temperature_hundredths);
+	{
+		OSDictionary * data = OSDictionary::withCapacity(8), * charger = OSDictionary::withCapacity(4);
+
+		put(data, "Temperature", b->temperature_hundredths);
+		put(data, "VirtualTemperature", b->temperature_hundredths);
+		put(data, "Voltage", b->voltage_uv > 0 ? b->voltage_uv / 1000 : 0);
+		put(data, "StateOfCharge", percent);
+		if (b->design_uah > 0) {
+			put(data, "DesignCapacity", b->design_uah / 1000);
+		}
+		if (b->cycles > 0) {
+			put(data, "CycleCount", b->cycles);
+		}
+		put(charger, "NotChargingReason", 0);           /* (none that this charger tells of) */
+		put(charger, "ChargingCurrent", b->current_ua > 0 ? b->current_ua / 1000 : 0);
+		object("BatteryData", data);
+		object("ChargerData", charger);
+		if (pack != NULL && data != NULL) {
+			pack->setProperty("BatteryData", data);
+			pack->setProperty("VirtualTemperature", (unsigned long long) b->temperature_hundredths, 32);
+			pack->setProperty("Temperature", (unsigned long long) b->temperature_hundredths, 32);
+		}
+		OSSafeReleaseNULL(data);
+		OSSafeReleaseNULL(charger);
+	}
 	if (b->charge_uah > 0) {
 		number("AppleRawCurrentCapacity", b->charge_uah / 1000);
 	}
@@ -232,6 +283,12 @@ DarwinBatteryReport(const struct darwin_battery_state * b)
 			OSSafeReleaseNULL(made);
 			return;
 		}
+		if ((pack = OSTypeAlloc(AppleSmartBatteryPack)) != NULL && !pack->init()) {
+			OSSafeReleaseNULL(pack);
+		}
+		if (pack != NULL) {
+			pack->setProperty("PackID", 0ull, 32);
+		}
 		made->report(b);        /* (the properties are there before anybody finds the service) */
 		if (!made->attach(platform)) {
 			made->release();
@@ -245,6 +302,13 @@ DarwinBatteryReport(const struct darwin_battery_state * b)
 		}
 		made->registerService();
 		battery = made;
+		if (pack != NULL && pack->attach(made)) {
+			if (pack->start(made)) {
+				pack->registerService();
+			} else {
+				pack->detach(made);
+			}
+		}
 		IOLog("DarwinBattery: the battery's power source is up: %d%%, %s\n", (b->percent_hundredths + 50) / 100,
 		    b->external ? (b->status == 1 ? "charging" : "on a charger, not charging") : "not on a charger");
 		return;

@@ -50,6 +50,7 @@
 #include <kern/clock.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
+#include <kern/sched_prim.h>
 #include <os/atomic_private.h>
 #include <libkern/libkern.h>
 #include <stdarg.h>
@@ -181,6 +182,7 @@ static bool hc_irq_active;                      /* GICv3 SPI attached for transf
 static uint32_t hc_irq_intid;
 static volatile uint32_t hc_irq_waiting;        /* slots currently awaiting IRQ wakeup */
 static uint64_t hc_irq_count;
+uint32_t hc_irq_late;                           /* waits the 50 ms ended: an interrupt that did not come */
 static uint32_t hc_leave;                       /* ufs_native_leave=1 (a test): the list left in at the end, for the loader */
 static volatile bool hc_in, hc_closed, hc_dead;
 static uint32_t hc_is_in, hc_cnr_in;            /* IS and UTRLCNR when this kernel's list went in */
@@ -800,8 +802,10 @@ hc_ring(struct hc_slot *s)
 	istate = ml_set_interrupts_enabled(FALSE);
 	ok = hc_in && (hc_proven || s->number == SLOT_PROOF) && !hc_closed && !hc_dead &&
 	    (hc_standalone || *hc_loader.take_back == 0) &&
-	    hc_read(UFSHC_UTRLBA) == hc_list_lo && hc_read(UFSHC_UTRLBAU) == hc_list_hi &&
-	    (hc_read(UFSHC_UTRLRSR) & 1) != 0 && (hc_read(UFSHC_UTRLDBR) & bit) == 0;
+	    /* (nobody else has this controller when it is this kernel's alone: its list is not looked for again each time, four
+	     * reads of a slow register with the interrupts off) */
+	    (hc_standalone || (hc_read(UFSHC_UTRLBA) == hc_list_lo && hc_read(UFSHC_UTRLBAU) == hc_list_hi &&
+	    (hc_read(UFSHC_UTRLRSR) & 1) != 0)) && (hc_read(UFSHC_UTRLDBR) & bit) == 0;
 	if (ok) {
 		hc_write(UFSHC_UTRLDBR, bit);
 	}
@@ -906,13 +910,19 @@ static void
 hc_isr(__unused void *context, __unused uint32_t intid)
 {
 	uint32_t is = hc_read(UFSHC_IS);
+
+	/*
+	 * (cleared first, then the doorbell read: a request done between the two, the other way round, had its interrupt
+	 * cleared with nobody woken, and its waiter slept out its 50 ms)
+	 */
+	if (is != 0) {
+		hc_write(UFSHC_IS, is);
+		(void)hc_read(UFSHC_IS);
+	}
 	uint32_t db = hc_read(UFSHC_UTRLDBR);
 	uint32_t waiting = __atomic_load_n(&hc_irq_waiting, __ATOMIC_ACQUIRE);
 	uint32_t done = waiting & ~db;
 
-	if (is != 0) {
-		hc_write(UFSHC_IS, is);
-	}
 	hc_irq_count++;
 	if (is & IS_FATAL) {
 		/* Wake all sleeping waiters so they notice the fault promptly. */
@@ -926,13 +936,20 @@ hc_isr(__unused void *context, __unused uint32_t intid)
 	}
 }
 
+/*
+ * With the interrupt, nobody looks at the doorbell for long: a write's 2 ms and a flush's 5 were the poller's time, and
+ * two thirds of all the kernel ran were a processor going round here (sapphire, kern.kprof). sysctl kern.ufs_spin: how
+ * long a waiter looks before it sleeps, us; 0: what each request asks, as before.
+ */
+uint32_t hc_irq_spin_us = 4;             /* (the shortest read takes some 150 us: looking for longer finds nothing) */
+
 static int
 hc_complete_spin(struct hc_slot *s, const char *what, bool tur, uint32_t spin_us)
 {
 	uint64_t started = mach_absolute_time(), us;
 	volatile const uint8_t *r = (volatile const uint8_t *)s->ucd + UCD_RESPONSE;
 	uint32_t ocs, bit = 1u << s->number;
-	uint32_t spin = spin_us != 0 ? spin_us : hc_spin_us;
+	uint32_t spin = hc_irq_active && hc_irq_spin_us != 0 ? hc_irq_spin_us : spin_us != 0 ? spin_us : hc_spin_us;
 
 	uint64_t polls = 1;
 
@@ -942,18 +959,32 @@ hc_complete_spin(struct hc_slot *s, const char *what, bool tur, uint32_t spin_us
 	}
 	if (hc_read(UFSHC_UTRLDBR) & bit) {
 		if (hc_irq_active) {
-			struct timespec slice = { 0, 50000000 }; /* 50 ms fallback if IRQ wakeup raced */
+			os_atomic_inc(&hc_sleeps, relaxed);
+			/*
+			 * asleep first (assert_wait), then the doorbell read: an interrupt between a look at it and the sleep woke
+			 * nobody, and this waited 50 ms for nothing
+			 */
+			for (;;) {
+				uint64_t deadline;
 
-			lck_mtx_lock(&hc_lock);
-			hc_sleeps++;
-			__atomic_fetch_or(&hc_irq_waiting, bit, __ATOMIC_RELEASE);
-			while ((hc_read(UFSHC_UTRLDBR) & bit) != 0) {
+				clock_interval_to_deadline(50, NSEC_PER_MSEC, &deadline);
+				assert_wait_deadline((event_t)s, THREAD_UNINT, deadline);
+				__atomic_fetch_or(&hc_irq_waiting, bit, __ATOMIC_SEQ_CST);
+				if ((hc_read(UFSHC_UTRLDBR) & bit) == 0) {
+					clear_wait(current_thread(), THREAD_AWAKENED);
+					break;
+				}
+				if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT && (hc_read(UFSHC_UTRLDBR) & bit) == 0) {
+					hc_irq_late++;                  /* (done, and nobody said so; a request of over 50 ms is not one) */
+				}
+				if ((hc_read(UFSHC_UTRLDBR) & bit) == 0) {
+					break;
+				}
 				us = hc_us_since(started);
 				if (us > TIMEOUT_MS * 1000ULL || (hc_read(UFSHC_IS) & IS_FATAL)) {
 					bool fatal = (hc_read(UFSHC_IS) & IS_FATAL) != 0;
 
 					__atomic_fetch_and(&hc_irq_waiting, ~bit, __ATOMIC_ACQ_REL);
-					lck_mtx_unlock(&hc_lock);
 					hc_say("ufs: native: slot %u (%s) failed/timed out (doorbell %08x, IS %08x, HCS %08x)\n",
 					    s->number, what, hc_read(UFSHC_UTRLDBR), hc_read(UFSHC_IS), hc_read(UFSHC_HCS));
 					hc_write(UFSHC_UTRLCLR, ~bit);
@@ -962,10 +993,8 @@ hc_complete_spin(struct hc_slot *s, const char *what, bool tur, uint32_t spin_us
 					}
 					return fatal ? EIO : ETIMEDOUT;
 				}
-				(void)msleep(s, &hc_lock, PRIBIO, "ufshc-irq", &slice);
 			}
 			__atomic_fetch_and(&hc_irq_waiting, ~bit, __ATOMIC_ACQ_REL);
-			lck_mtx_unlock(&hc_lock);
 		} else {
 			struct timespec second = { 1, 0 };
 
@@ -1447,6 +1476,94 @@ hc_slot_unit_attention(const struct hc_slot *s)
 
 	return ocs == OCS_SUCCESS && (r[0] & 0x3f) == UPIU_RESPONSE && r[3] == s->number && r[6] == 0 &&
 	    r[7] == 0x02 && (r[34 + 2] & 0x0f) == 0x06;
+}
+
+#define WRITE_BLOCKS_AT_ONCE    16              /* (of the 32: the readers keep the rest) */
+
+int
+ufshc_write_blocks(uint8_t lun, uint64_t base, const struct ufshc_block *v, uint32_t count)
+{
+	struct {
+		struct hc_slot *slot;
+		uint64_t        lba;
+		uint32_t        blocks;
+	} q[WRITE_BLOCKS_AT_ONCE];
+	uint32_t head = 0, tail = 0, at = 0;
+	const uint32_t per = hc_slot_buffer / BLOCK;
+	const uint64_t started = mach_absolute_time();
+	int error = 0;
+
+	if (!ufshc_can_write()) {
+		return ENXIO;
+	}
+	while ((at < count && error == 0) || head != tail) {
+		while (at < count && error == 0 && tail - head < WRITE_BLOCKS_AT_ONCE) {
+			struct hc_slot *s = hc_take(head == tail);
+			uint32_t n = 0;
+			struct hc_cmd c;
+			int e;
+
+			if (s == NULL) {
+				if (head == tail) {
+					error = at == 0 ? ENXIO : EIO;
+				}
+				break;
+			}
+			do {
+				memcpy(s->data + (size_t)n * BLOCK, v[at + n].data, BLOCK);
+				n++;
+			} while (n < per && at + n < count && v[at + n].block == v[at].block + n);
+			FlushPoC_DcacheRegion((vm_offset_t)s->data, (size_t)n * BLOCK);
+			hc_make_write(&c, lun, (uint8_t)s->number, base + v[at].block, n);
+			e = hc_place(s, &c, n * BLOCK);
+			if (e == 0) {
+				e = hc_ring(s);
+			}
+			if (e != 0) {
+				hc_give(s);
+				error = e == ENXIO && at != 0 ? EIO : e;
+				break;
+			}
+			q[tail % WRITE_BLOCKS_AT_ONCE].slot = s;
+			q[tail % WRITE_BLOCKS_AT_ONCE].lba = base + v[at].block;
+			q[tail % WRITE_BLOCKS_AT_ONCE].blocks = n;
+			tail++;
+			at += n;
+		}
+		if (head != tail) {
+			/*
+			 * With nothing more to ring, the last first: one sleep until it is done, and those before it are done by then
+			 * or nearly (in turn, the waiter was woken for each of the sixteen)
+			 */
+			const bool last_first = at >= count || error != 0;
+			typeof(q[0]) *e = &q[(last_first ? tail - 1 : head) % WRITE_BLOCKS_AT_ONCE];
+			int r;
+
+			r = hc_complete_spin(e->slot, "a write of blocks", false, 2000);
+			if (r != 0) {
+				hc_say("ufs: native: that write was of LUN %u, blocks %llu..%llu\n", lun, e->lba, e->lba + e->blocks - 1);
+			}
+			if (r == 0) {
+				os_atomic_inc(&hc_writes, relaxed);
+				os_atomic_add(&hc_write_bytes, (uint64_t)e->blocks * BLOCK, relaxed);
+			} else if (error == 0) {
+				error = r;
+			}
+			if (r != ETIMEDOUT) {
+				hc_give(e->slot);
+			}
+			if (last_first) {
+				tail--;
+			} else {
+				head++;
+			}
+		}
+	}
+	if (error != 0) {
+		os_atomic_inc(&hc_write_errors, relaxed);
+	}
+	os_atomic_add(&hc_write_wait_us, hc_us_since(started), relaxed);
+	return error;
 }
 
 /* The unit's write cache to the flash (SYNCHRONIZE CACHE(10)): what was written before it is stored when it is done */

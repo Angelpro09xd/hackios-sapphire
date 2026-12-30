@@ -21,10 +21,14 @@ struct i2c_gpio {
 	uint32_t found_cfg[2], found_io[2];     /* as they were when the bus was taken */
 };
 
+#ifndef I2C_GPIO_HALF_US
+#define I2C_GPIO_HALF_US        5       /* 100 kHz at most */
+#endif
+
 static inline void
 i2c_gpio_half_bit(void)
 {
-	spin_us(5);                     /* 100 kHz at most */
+	spin_us(I2C_GPIO_HALF_US);
 }
 
 /* a line let go (high, unless the other side holds it) or driven low */

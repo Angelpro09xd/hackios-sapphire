@@ -122,6 +122,15 @@ loader_screen_shown(uint64_t phys)
 	loader_screen_shown_frame(phys, 0, 0, 0);
 }
 
+/* what loader_screen_shown_frame() was told last (kern.darwin.screen, bsd/dev/board/input.c) */
+uint64_t loader_screen_now(uint64_t *geometry);
+uint64_t
+loader_screen_now(uint64_t *geometry)
+{
+	*geometry = loader_live.screen_geometry;
+	return loader_live.screen;
+}
+
 /* Valid from the first instruction of C code: does not depend on gVirtBase/gPhysBase being set up. */
 static inline uint64_t
 static_kvtophys(const void *va)

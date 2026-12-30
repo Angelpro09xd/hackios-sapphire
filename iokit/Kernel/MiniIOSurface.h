@@ -181,6 +181,10 @@ public:
 	/* the physical address of `memory` when it is one piece below 4 GB, for the display controller to fetch the pixels
 	 * from itself (MiniIOSurfaceSetScanout); 0 otherwise */
 	uint64_t                        scanoutPhys;
+	/* how the GPU lays the pixels out, when not in rows but in its compressed tiles (UBWC), as the window server's Metal said it by
+	 * the value "DarwinTiled": the tiles' offset, bits 0 to 23, their pitch, 24 to 39, and the flags' pitch, 40 to 55, the flags
+	 * first; 0: rows. Of a surface of scanoutPhys alone: the display controller reads such tiles, no processor does */
+	uint64_t                        tiledAs;
 	IOOptionBits                    memoryCache;    /* what a mapping of `memory` says of the cache; 0: nothing */
 	uint32_t                        purgeable;
 	/*
@@ -281,6 +285,7 @@ void            MiniIOSurfaceDrop(MiniIOSurface * surface);
  * in one piece below 4 GB, which the display controller can show directly, scaled to the panel (MiniIOMobileFramebuffer:
  * scanout) -- no copy of the frame by the processor. 0 x 0: none such.
  */
+bool            MiniIOSurfaceTiled(MiniIOSurface * surface, uint64_t as);      /* (tiledAs) false: not of that surface */
 unsigned        MiniIOSurfaceSetScanout(uint32_t width, uint32_t height);
 /* where the display controller fetches SURFACE's first pixel from, or 0 when it cannot (not such a surface) */
 uint64_t        MiniIOSurfaceScanoutAddress(MiniIOSurface * surface);

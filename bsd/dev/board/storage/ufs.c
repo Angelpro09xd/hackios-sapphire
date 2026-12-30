@@ -47,6 +47,7 @@
 #include <sys/conf.h>
 #include <sys/disk.h>
 #include <sys/errno.h>
+#include <sys/msgbuf.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
 #include <sys/sysctl.h>
@@ -90,7 +91,7 @@
  * into that window and nowhere else (ufshc_set_write_window), or, when that driver is not in, through the loader as
  * /dev/rufs_darwin's do.
  */
-#define UFS_VAR_FIRST      3145728ULL
+#define UFS_VAR_FIRST      4194304ULL             /* (sapphire: 16 GiB: the system alone is 12.3) */
 
 /* iokit/Kernel/BoardMedia.cpp: an IOMedia "disk0" of BYTES */
 #define UFS_VAR_MINOR      BLOCK_MAX_PARTS
@@ -257,6 +258,8 @@ static bool ufs_write_out, ufs_write_was_native;        /* the list is out for w
 static uint64_t ufs_writes, ufs_write_bytes, ufs_write_errors, ufs_write_refused;
 
 SYSCTL_DECL(_kern_darwin);
+extern unsigned int darwin_tlb_pages;
+SYSCTL_UINT(_kern_darwin, OID_AUTO, tlb_pages, CTLFLAG_RW | CTLFLAG_LOCKED, &darwin_tlb_pages, 0, "more pages than these: the whole address space flushed (osfmk/arm/pmap/pmap.c)");
 SYSCTL_QUAD(_kern_darwin, OID_AUTO, ufs_requests, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_requests,
     "requests the phone's storage has answered through the loader");
 SYSCTL_QUAD(_kern_darwin, OID_AUTO, ufs_errors, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_errors,
@@ -830,6 +833,32 @@ ufs_var_write_blocks(uint64_t offset, const uint8_t *p, uint64_t len)
 	return error;
 }
 
+/*
+ * Blocks of the data volume, each with its own place, sent together (apfs's commit: some 34 of them, one after another
+ * they were 40 of its 47 ms). BASE is in bytes. ENXIO, nothing written: not this device, or not through this driver now.
+ */
+int
+darwin_ufs_var_write_blocks(dev_t dev, uint64_t base, const struct ufshc_block *v, uint32_t count)
+{
+	const uint64_t size = ufs_is_var(dev) ? ufs_var_bytes() : 0;
+	int error;
+
+	if (size == 0 || base % 4096 != 0 || !(ufs_var_native && ufs_native_on && ufshc_can_write())) {
+		return ENXIO;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		if (v[i].block >= size / 4096 || base + v[i].block * 4096 + 4096 > size || (i != 0 && v[i].block <= v[i - 1].block)) {
+			return ENXIO;
+		}
+	}
+	error = ufshc_write_blocks(ufs_var_lun, ufs_var_lba + base / 4096, v, count);
+	if (error == 0) {
+		os_atomic_add(&ufs_var_writes, 1, relaxed);
+		os_atomic_add(&ufs_var_write_bytes, (uint64_t)count * 4096, relaxed);
+	}
+	return error;
+}
+
 static int
 ufs_var_flush(void)
 {
@@ -933,7 +962,12 @@ ufs_var_strategy(buf_t bp)
 	 * the UPL's pages were freed while the first still had them mapped: pmap_assert_free. buf_map_range() waits for
 	 * the UPL's mapping to be free instead.)
 	 */
-	if ((error = buf_map_range(bp, &mapped)) == 0) {
+	/*
+	 * (What goes to the disk is mapped to be read and no more: a mapping of the kernel's one can write through says the
+	 * page is modified the moment it is made, after the UPL took that mark off, and so no page of any file was ever
+	 * clean again: each fsync wrote every page the file had in memory, twice.)
+	 */
+	if ((error = buf_map_range_with_prot(bp, &mapped, (buf_flags(bp) & B_READ) ? VM_PROT_READ | VM_PROT_WRITE : VM_PROT_READ)) == 0) {
 		error = ufs_var_io(!(buf_flags(bp) & B_READ), offset, (uint8_t *)mapped, len);
 		buf_unmap_range(bp);
 	}
@@ -963,6 +997,13 @@ ufs_var_ioctl(u_long cmd, caddr_t data)
 		return 0;
 	case DKIOCGETBLOCKCOUNT:
 		*(uint64_t *)data = ufs_var_bytes() / ufs_var_bsize;
+		return 0;
+	case DKIOCISSOLIDSTATE:
+		/*
+		 * flash. Not told so, the kernel holds the reads and page faults of whoever is not in front back as for a disk
+		 * that turns: 250 to 600 ms EACH (throttle_lowpri_io), and SpringBoard waited for those programs
+		 */
+		*(uint32_t *)data = 1;
 		return 0;
 	case DKIOCISWRITABLE:
 		*(uint32_t *)data = 1;
@@ -1114,7 +1155,7 @@ ufs_serve(buf_t bp)
 	 * gives them one, as ufs_var_strategy() says why (for any other request it is buf_dataptr()), and
 	 * buf_unmap_range() takes it back in this thread before the request is done.
 	 */
-	if ((error = buf_map_range(bp, &mapped)) == 0) {
+	if ((error = buf_map_range_with_prot(bp, &mapped, (buf_flags(bp) & B_READ) ? VM_PROT_READ | VM_PROT_WRITE : VM_PROT_READ)) == 0) {
 		if (buf_flags(bp) & B_READ) {
 			error = ufs_read(part, offset, (uint8_t *)mapped, len);
 		} else {
@@ -1240,6 +1281,13 @@ ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc
 		return 0;
 	case DKIOCGETBLOCKCOUNT:
 		*(uint64_t *)data = ufs_part_bytes(part) / ufs_bsize[part];
+		return 0;
+	case DKIOCISSOLIDSTATE:
+		/*
+		 * flash. Not told so, the kernel holds the reads and page faults of whoever is not in front back as for a disk
+		 * that turns: 250 to 600 ms EACH (throttle_lowpri_io), and SpringBoard waited for those programs
+		 */
+		*(uint32_t *)data = 1;
 		return 0;
 	case DKIOCISWRITABLE:
 		*(uint32_t *)data = ufs_parts_tbl[part].block_rw ? 1 : 0;
@@ -1589,12 +1637,29 @@ ufs_fnv(uint64_t h, const uint8_t *p, uint64_t n)
 	return h;
 }
 
+/* sapphire: the partition "iosroot" where the board file's storage { } says the port's own is, to the block: "darwin" */
+static bool
+ufs_iosroot_is_own(uint32_t i)
+{
+	const struct ufs_part_desc *p = &ufs_parts_tbl[i];
+
+	return UFS_OWN && strcmp(p->name, "iosroot") == 0 && p->lun == 0 && p->start_lba == UFS_DARWIN_FIRST &&
+	       p->blocks == UFS_DARWIN_BLOCKS && p->block_size == 4096;
+}
+
 static uint32_t
 ufs_entry(const char *name)
 {
 	for (uint32_t i = 0; i < ufs_parts; i++) {
 		if (strcmp(ufs_parts_tbl[i].name, name) == 0) {
 			return i;
+		}
+	}
+	if (strcmp(name, "darwin") == 0 && ufs_standalone_mode) {
+		for (uint32_t i = 0; i < ufs_parts; i++) {
+			if (ufs_iosroot_is_own(i)) {
+				return i;
+			}
 		}
 	}
 	return BLOCK_MAX_PARTS;
@@ -2281,13 +2346,62 @@ ufs_publish_nodes(void)
 	for (uint32_t i = 0; i < ufs_parts; i++) {
 		if (!(ufs_parts_tbl[i].flags & BLOCK_PART_UNIT) &&
 		    (strcmp(ufs_parts_tbl[i].name, "darwin_root") == 0 ||
-		     strcmp(ufs_parts_tbl[i].name, "darwin") == 0)) {
+		     strcmp(ufs_parts_tbl[i].name, "darwin") == 0 || ufs_iosroot_is_own(i))) {
 			(void)darwin_media_publish("disk0", ufs_parts_tbl[i].blocks * ufs_parts_tbl[i].block_size,
 			    ufs_parts_tbl[i].block_size, ufs_bmajor, (int)i);
 			break;
 		}
 	}
 	return made;
+}
+
+/*
+ * sapphire: boot-arg varlog=SECONDS: the loader's log and the kernel's message buffer, every so often, into the 16 MB of the port's
+ * own partition before the data volume (its blocks 4190208..4194303), for the host to read from Android: the loader cannot
+ * write them once this kernel's own driver has the controller. Block 0: magic, sequence, the log's length, ring and wrap,
+ * the message buffer's size and place; from block 1 on the log as it lies in memory; from block 512 on the message buffer.
+ */
+#define UFS_VARLOG_FIRST   (UFS_VAR_FIRST - 4096)
+#define UFS_VARLOG_MSG     512ULL
+extern char     loader_log[];
+extern uint32_t loader_log_len, loader_log_ring_at;
+extern bool     loader_log_wrapped;
+static uint32_t ufs_varlog_secs;
+static uint64_t ufs_varlog_lba;
+
+static void
+ufs_varlog_thread(__unused void *arg, __unused wait_result_t wait)
+{
+	uint8_t *head = kalloc_data(4096, Z_WAITOK | Z_ZERO);
+	int idle;
+	uint64_t seq = 0;
+	int error = 0;
+
+	while (head != NULL && error == 0) {
+		uint32_t len = MIN(loader_log_len, 1536u * 1024), size = 0;
+		uint32_t *w = (uint32_t *)(void *)(head + 8);
+
+		if (msgbufp != NULL && msgbufp->msg_bufc != NULL && msgbufp->msg_size > 0) {
+			size = MIN((uint32_t)msgbufp->msg_size, 8u << 20) & ~4095u;
+		}
+		memcpy(head, "SWEETLOG", 8);
+		w[0] = (uint32_t)++seq;
+		w[1] = len;
+		w[2] = loader_log_ring_at;
+		w[3] = loader_log_wrapped;
+		w[4] = size;
+		w[5] = msgbufp != NULL ? (uint32_t)msgbufp->msg_bufx : 0;
+		error = ufshc_write(0, (ufs_varlog_lba + 1) * 4096, (const uint8_t *)loader_log, (len + 4095) & ~4095u);
+		if (error == 0 && size > 0) {
+			error = ufshc_write(0, (ufs_varlog_lba + UFS_VARLOG_MSG) * 4096, (const uint8_t *)msgbufp->msg_bufc, size);
+		}
+		if (error == 0) {
+			error = ufshc_write(0, ufs_varlog_lba * 4096, head, 4096);
+		}
+		struct timespec ts = { .tv_sec = ufs_varlog_secs };
+		(void)msleep(&idle, NULL, PRIBIO, "varlog", &ts);
+	}
+	printf("ufs: varlog: ended (%d)\n", error);
 }
 
 static bool
@@ -2393,6 +2507,16 @@ ufs_init_standalone(uint64_t hc_pa, uint32_t hc_irq)
 			}
 		}
 	}
+	if (write_ask == 1 && ufs_write_part >= 0 && ufs_iosroot_is_own((uint32_t)ufs_write_part) &&
+	    ufs_parts_tbl[ufs_write_part].write_first <= UFS_VARLOG_FIRST &&
+	    PE_parse_boot_argn("varlog", &ufs_varlog_secs, sizeof(ufs_varlog_secs)) && ufs_varlog_secs > 0) {
+		thread_t thread;
+
+		ufs_varlog_lba = ufs_parts_tbl[ufs_write_part].start_lba + UFS_VARLOG_FIRST;
+		if (kernel_thread_start(ufs_varlog_thread, NULL, &thread) == KERN_SUCCESS) {
+			thread_deallocate(thread);
+		}
+	}
 	if (PE_parse_boot_argn("ufs_check", &check, sizeof(check)) && check == 2) {
 		ufs_check((void *)1, THREAD_AWAKENED);
 		darwin_ufs_report("after the check");
@@ -2404,6 +2528,13 @@ ufs_init_standalone(uint64_t hc_pa, uint32_t hc_irq)
 void
 darwin_ufs_init(void)
 {
+	extern uint32_t darwin_kprof_every;
+	extern int darwin_kprof_on;
+
+	/* kprof_boot=N: sysctl kern.kprof's looks from here on, one in N, until there is no room for more */
+	if (PE_parse_boot_argn("kprof_boot", &darwin_kprof_every, sizeof(darwin_kprof_every)) && darwin_kprof_every != 0) {
+		darwin_kprof_on = 1;
+	}
 	uint64_t pa = 0, buffer_pa, hc_pa = 0;
 	uint32_t check = 0, made = 0, standalone_ask = 0, hc_irq = 0, root_rw = 0;
 	vm_offset_t base;

@@ -121,6 +121,20 @@ extern struct adreno_is {
 	bool    kept;                   /* it stays on, for the system to draw with */
 } adreno_is;
 
+/* ---- adreno_a610.c: a GPU without a GMU (the SM6225's) ---- */
+
+extern bool adreno_a610;                /* this is that one */
+#define ADRENO_A610_LOW         0x4000ull       /* at the end of lowdma=: this driver's (also in MiniIOSurface.cpp) */
+#define ADRENO_A610_SKIPS       (1u << 2 | 1u << 3 | 1u << 5 | 1u << 7 | 0x1fe00u | 1u << 17)
+extern bool(*const adreno_a610_steps[22])(void);
+bool adreno_a610_board(void);
+bool adreno_a610_ready(void);
+void adreno_a610_stop(void);
+const uint8_t *adreno_a610_file(const char *name, uint64_t *size);
+bool adreno_a610_low_copy(const uint8_t *from, uint64_t size, uint64_t *phys);
+bool adreno_a610_zap_resume(void);
+void adreno_a610_core_registers(void);
+
 /* ---- adreno_clock.c: steps 1 to 5 ---- */
 
 extern struct block adreno_gcc, adreno_gpucc, adreno_qfprom;

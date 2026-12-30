@@ -66,6 +66,9 @@ cul(struct apfs_w *w)
 static struct apfs_wblk *
 blk_find(struct apfs_w *w, uint64_t addr)
 {
+	if (w->hash == NULL) {
+		return NULL;
+	}
 	for (struct apfs_wblk *b = w->hash[addr & (APFS_W_HASH - 1)]; b != NULL; b = b->next) {
 		if (b->addr == addr) {
 			return b;
@@ -106,7 +109,13 @@ lru_front(struct apfs_w *w, struct apfs_wblk *b)
 static struct apfs_wblk *
 blk_new(struct apfs_w *w, uint64_t addr)
 {
-	struct apfs_wblk *b = apfs_alloc(sizeof(*b));
+	struct apfs_wblk *b;
+
+	/* (the table with the first block of all: read by the open, before there is anybody else) */
+	if (w->hash == NULL && (w->hash = apfs_alloc(APFS_W_HASH * sizeof(*w->hash))) == NULL) {
+		return NULL;
+	}
+	b = apfs_alloc(sizeof(*b));
 
 	if (b == NULL || (b->data = apfs_alloc(w->bs)) == NULL) {
 		if (b != NULL) {
@@ -161,6 +170,7 @@ blk_drop(struct apfs_w *w, struct apfs_wblk *b)
 	if (b->dirty) {
 		w->ndirty--;
 	}
+	w->nfresh -= b->fresh;
 	w->nblocks--;
 	blk_free(w, b);
 }
@@ -175,8 +185,11 @@ blk_drop_all(struct apfs_w *w)
 		blk_free(w, b);
 	}
 	w->blocks = w->blocks_tail = NULL;
-	w->nblocks = w->ndirty = 0;
-	memset(w->hash, 0, sizeof(w->hash));
+	w->nblocks = w->ndirty = w->nfresh = 0;
+	if (w->hash != NULL) {
+		apfs_free(w->hash, APFS_W_HASH * sizeof(*w->hash));
+		w->hash = NULL;
+	}
 }
 
 static void
@@ -541,6 +554,10 @@ static int
 mark_main(struct apfs_w *w, uint64_t addr, uint64_t count, bool on)
 {
 	uint32_t bpc = SM(w)->sm_blocks_per_chunk;
+
+	if (!on) {
+		w->no_run = 0;
+	}
 
 	for (uint64_t a = addr; a < addr + count; a++) {
 		uint64_t chunk = a / bpc;
@@ -983,6 +1000,9 @@ apfs_w_alloc_run(struct apfs_w *w, uint64_t count, uint64_t *addr)
 	if (count == 0 || count > bpc) {
 		return fail(w, EINVAL, "a run of no blocks, or longer than a chunk");
 	}
+	if (count > 1 && w->no_run != 0 && count >= w->no_run) {
+		return ENOSPC;          /* (looked for already, and nothing has been given back since: the caller asks for less) */
+	}
 	/* from where the last one ended, round the chunks once (the first again, from its start, at the end) */
 	first = (w->hint / bpc) % (w->chunk_count ? w->chunk_count : 1);
 	start_off = w->hint % bpc;
@@ -1013,7 +1033,12 @@ apfs_w_alloc_run(struct apfs_w *w, uint64_t count, uint64_t *addr)
 		}
 		return 0;
 	}
-	return fail(w, ENOSPC, "no free run of blocks that long");
+	if (count > 1) {
+		w->no_run = count;
+		w->why = "no free run of blocks that long";
+		return ENOSPC;          /* (not said: on a volume in use it is every other write, which then takes shorter runs) */
+	}
+	return fail(w, ENOSPC, "no free block");
 }
 
 int
@@ -1032,6 +1057,7 @@ apfs_w_alloc(struct apfs_w *w, uint64_t *addr, uint8_t **out)
 	}
 	memset(b->data, 0, w->bs);
 	blk_set_dirty(w, b);
+	w->nfresh += !b->fresh;
 	b->fresh = true;
 	*out = b->data;
 	cul(w);
@@ -1601,9 +1627,14 @@ live_check(const struct apfs_dev *dev, uint32_t bs, const struct apfs_wlive *liv
 	return err;
 }
 
+/* blocks written by the commits, by what they are: chunk bitmaps, chunk-info, the pool's bitmap, trees, queues, reaper and space manager, maps and superblocks */
+uint64_t apfs_w_step_blocks[8];
+static unsigned w_step;
+
 static int
 dev_write(struct apfs_w *w, uint64_t addr, const uint8_t *data)
 {
+	apfs_w_step_blocks[w_step & 7]++;
 	if (w->defer) {
 		struct apfs_wiolist *l = w->pending;
 		uint8_t *copy;
@@ -1693,6 +1724,35 @@ apfs_w_take_io(struct apfs_w *w)
 	return l;
 }
 
+/*
+ * The first N of V by address, those of one address as they were (a merge sort): what lies together goes in one request.
+ * A commit's hundred blocks were some 26 requests in the order they were made. With no memory for it, as they are.
+ */
+static void
+io_sort(struct apfs_wio *v, uint32_t n)
+{
+	struct apfs_wio *t, *from = v, *to;
+
+	if (n < 2 || (t = apfs_alloc((size_t)n * sizeof(*t))) == NULL) {
+		return;
+	}
+	to = t;
+	for (uint32_t w = 1; w < n; w *= 2) {
+		for (uint32_t i = 0; i < n; i += 2 * w) {
+			uint32_t a = i, am = MIN(i + w, n), b = am, bm = MIN(i + 2 * w, n), o = i;
+
+			while (a < am || b < bm) {
+				to[o++] = b >= bm || (a < am && from[a].addr <= from[b].addr) ? from[a++] : from[b++];
+			}
+		}
+		{ struct apfs_wio *x = from; from = to; to = x; }
+	}
+	if (from != v) {
+		memcpy(v, from, (size_t)n * sizeof(*v));
+	}
+	apfs_free(t, (size_t)n * sizeof(*t));
+}
+
 /* The blocks before the superblock, a flush, the superblock's, a flush: the order that keeps the last checkpoint whole */
 int
 apfs_w_io_write(const struct apfs_dev *dev, uint32_t bs, const struct apfs_wiolist *l)
@@ -1700,10 +1760,19 @@ apfs_w_io_write(const struct apfs_dev *dev, uint32_t bs, const struct apfs_wioli
 	const uint32_t most = 64;       /* blocks one write takes, when they lie one after another */
 	const char *why = NULL;
 	uint8_t *run;
-	int err;
+	int err = 0;
 
-	/* (nothing of it over what another writer's checkpoint may hold) */
-	if ((err = live_check(dev, bs, &l->was, &why)) != 0) {
+	/*
+	 * (nothing of it over what another writer's checkpoint may hold. The kernel's volume is the phone's own flash, which
+	 * nobody else writes while this runs, and the mount has just found the newest superblock: the whole descriptor ring
+	 * read before every fsync was for nothing. Looked at now and then all the same, for a mistake of ours)
+	 */
+#ifdef KERNEL
+	const bool look = (l->xid & 63) == 0;
+#else
+	const bool look = true;
+#endif
+	if (look && (err = live_check(dev, bs, &l->was, &why)) != 0) {
 		apfs_log("write: %s: transaction %llu not written\n", why != NULL ? why : "the descriptor ring does not read",
 		    (unsigned long long)l->xid);
 		return err;
@@ -1711,12 +1780,28 @@ apfs_w_io_write(const struct apfs_dev *dev, uint32_t bs, const struct apfs_wioli
 	if ((run = apfs_alloc((size_t)most * bs)) == NULL) {
 		return ENOMEM;
 	}
+	if (l->super_from <= l->n) {
+		io_sort(l->v, l->super_from);
+		/* (one address twice: the same contents both times, the later ones, whichever the disk does last) */
+		for (uint32_t i = l->super_from; i-- > 1;) {
+			if (l->v[i - 1].addr == l->v[i].addr) {
+				memcpy(l->v[i - 1].data, l->v[i].data, bs);
+			}
+		}
+	}
 	for (uint32_t i = 0; i < l->n && err == 0;) {
 		uint32_t j = i + 1;
 
 		if (i == l->super_from && dev->flush != NULL && (err = dev->flush(dev->ctx)) != 0) {
 			break;
 		}
+		/* (what goes before the superblock, all at once: the flush after it is all the order there has to be) */
+		if (i == 0 && l->super_from > 1 && l->super_from <= l->n && dev->write_blocks != NULL &&
+		    (err = dev->write_blocks(dev->ctx, bs, l->v, l->super_from)) != ENXIO) {
+			i = l->super_from;
+			continue;
+		}
+		err = 0;
 		while (j < l->n && j != l->super_from && j - i < most && l->v[j].addr == l->v[j - 1].addr + 1) {
 			j++;
 		}
@@ -1771,6 +1856,7 @@ apfs_w_commit(struct apfs_w *w)
 		}
 	}
 
+	w_step = 0;
 	/* 0. what the pool's queue holds from a transaction on the medium since: free again (the commit's writes may have it) */
 	if ((err = fq_flush(w, APFS_SFQ_IP)) != 0) {
 		return err;
@@ -1807,6 +1893,7 @@ apfs_w_commit(struct apfs_w *w)
 		bm->dirty = false;
 		bm->fresh = false;
 	}
+	w_step = 1;
 	/* 2. the chunk-info blocks changed: each to a new block of the pool */
 	for (uint32_t c = 0; c < w->cib_count; c++) {
 		struct apfs_wcib *cib = &w->cib[c];
@@ -1833,6 +1920,7 @@ apfs_w_commit(struct apfs_w *w)
 		cib->fresh = false;
 	}
 	w->moves = 0;
+	w_step = 2;
 	/* 3. the internal pool's bitmap, block by block, into the ring slot after the last (the old slot freed) */
 	for (uint32_t i = 0; i < sm->sm_ip_bm_size_in_blocks; i++) {
 		uint16_t *slot = sm16(w, sm->sm_ip_bitmap_offset + 2 * i);
@@ -1864,8 +1952,10 @@ apfs_w_commit(struct apfs_w *w)
 			return err;
 		}
 	}
+	w_step = 3;
 	/* 4. every other block the transaction changed (the internal pool's frees above are in the queue now) */
-	for (struct apfs_wblk *b = w->blocks; b != NULL; b = b->lru_next) {
+	/* (the list is of every block held, tens of thousands, and those changed are at its head: no further than the last) */
+	for (struct apfs_wblk *b = w->blocks; b != NULL && w->ndirty != 0; b = b->lru_next) {
 		if (!b->dirty) {
 			continue;
 		}
@@ -1874,8 +1964,8 @@ apfs_w_commit(struct apfs_w *w)
 			return err;
 		}
 		b->dirty = false;
+		w->ndirty--;
 	}
-	w->ndirty = 0;
 	/* 5. the ephemeral objects: the free queues' trees (their counts into the space manager), the reaper, the space manager */
 	if ((err = fq_build(w, APFS_SFQ_IP, &el)) != 0 || (err = fq_build(w, APFS_SFQ_MAIN, &el)) != 0) {
 		goto out;
@@ -1942,6 +2032,7 @@ apfs_w_commit(struct apfs_w *w)
 				blocks += data_blocks - at;
 				at = 0;
 			}
+			w_step = eph[e].subtype == APFS_OBJECT_TYPE_SPACEMAN_FREE_QUEUE ? 4 : 5;
 			for (uint32_t k = 0; k < nb; k++) {
 				if (k == 0) {
 					seal(eph[e].data, eph[e].size);   /* (the checksum covers the whole object) */
@@ -1960,6 +2051,7 @@ apfs_w_commit(struct apfs_w *w)
 			at += nb;
 			blocks += nb;
 		}
+		w_step = 6;
 		cpm->cpm_flags = APFS_CHECKPOINT_MAP_LAST;
 		apfs_w_obj_init(cpmblk, desc_base + desc_at, w->xid, APFS_OBJ_PHYSICAL | APFS_OBJECT_TYPE_CHECKPOINT_MAP, 0);
 		seal(cpmblk, w->bs);
@@ -2006,7 +2098,8 @@ apfs_w_commit(struct apfs_w *w)
 		w->durable = w->xid;
 	}
 	w->xid++;
-	for (struct apfs_wblk *b = w->blocks; b != NULL; b = b->lru_next) {
+	for (struct apfs_wblk *b = w->blocks; b != NULL && w->nfresh != 0; b = b->lru_next) {
+		w->nfresh -= b->fresh;
 		b->fresh = false;
 	}
 	w->allocated = w->freed = 0;

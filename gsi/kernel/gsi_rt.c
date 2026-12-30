@@ -9,7 +9,7 @@
 #include "gsi_boot.h"
 
 /* C++'s static destructors would be registered here; the kernel never exits */
-void *__dso_handle;
+__attribute__((weak)) void *__dso_handle;   /* (weak: LLVM's ld64.lld makes one of its own) */
 int atexit(void (*fn)(void));
 int
 atexit(void (*fn)(void))

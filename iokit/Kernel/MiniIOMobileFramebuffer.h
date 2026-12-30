@@ -251,6 +251,8 @@ public:
 	MiniIOSurface * fFrontSurface;
 	MiniIOSurface * fPendingSurface;
 	uint32_t        fPipeSaved[13];
+	uint32_t        fFormatSaved[6];
+	uint64_t        fPipeTiled;             /* the surface's tiledAs the pipe is set for (MiniIOSurface.h) */
 	bool            fPipeScaled, fScanoutOK;
 #if DARWIN_GSI
 	uint32_t        fUmPendingSeq;          /* the launcher's number for the frame flushed last (gsi_display_frame()) */
@@ -347,6 +349,7 @@ public:
 	void flipStart(void);
 	unsigned flipBack(void);
 	bool pollFlipSettle(void);
+	bool otherWaits(const void * surface);
 	uint32_t flipDueUs(const void * surface);
 	void flipSettle(void);
 	void flipShow(unsigned buffer);
@@ -355,6 +358,10 @@ public:
 	void pipeWrite(uint32_t offset, uint32_t value, const char * name);
 	void pipeScaled(MiniIOSurface * s);
 	void pipeUnscaled(void);
+	void            pipeFormat(uint64_t as);
+public:
+	bool            panelSum(uint32_t out[4]);
+private:
 	MiniIOSurface * scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, uint64_t * address);
 	bool scannable(const uint8_t * swap, unsigned layer, MiniIOSurface * s, uint64_t * address);
 	void planesStart(void);

@@ -46,7 +46,11 @@
  * tries, and leaves the pages dirty for another round when it is held, as ramfs does.
  */
 
+#include <sys/sysctl.h>
 #include "apfs_rw_internal.h"
+#include <dev/board/ufshc.h>
+
+extern int darwin_ufs_var_write_blocks(dev_t dev, uint64_t base, const struct ufshc_block *v, uint32_t count);
 
 LCK_GRP_DECLARE(apfs_rw_grp, "apfs-rw");
 int(**apfs_rw_vnodeop_p)(void *);
@@ -129,6 +133,42 @@ rw_dev_write(void *ctx, uint64_t off, const void *buf, size_t len)
 
 	rm->rm_t_dwrite += rw_us(t0);
 	rm->rm_n_dwrite++;
+	return error;
+}
+
+/* A commit's blocks sent together, sorted by their place (two for one place, which has an order: ENXIO, one by one) */
+int
+rw_dev_write_blocks(void *ctx, uint32_t bs, const struct apfs_wio *v, uint32_t n)
+{
+	struct apfs_rwmount *rm = ctx;
+	const uint64_t t0 = mach_absolute_time();
+	struct ufshc_block *b;
+	int error;
+
+	if (bs != 4096 || (b = kalloc_data((size_t)n * sizeof(*b), Z_WAITOK)) == NULL) {
+		return ENXIO;
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		b[i].block = v[i].addr;
+		b[i].data = v[i].data;
+	}
+	for (uint32_t gap = n / 2; gap > 0; gap /= 2) {
+		for (uint32_t i = gap; i < n; i++) {
+			const struct ufshc_block one = b[i];
+			uint32_t k = i;
+
+			for (; k >= gap && b[k - gap].block > one.block; k -= gap) {
+				b[k] = b[k - gap];
+			}
+			b[k] = one;
+		}
+	}
+	error = darwin_ufs_var_write_blocks(vnode_specrdev(rm->rm_devvp), rm->rm_base, b, n);
+	kfree_data(b, (size_t)n * sizeof(*b));
+	if (error != ENXIO) {
+		rm->rm_t_dwrite += rw_us(t0);
+		rm->rm_n_dwrite++;
+	}
 	return error;
 }
 
@@ -447,6 +487,51 @@ rw_push_written(struct apfs_rwmount *rm)
 }
 
 /*
+ * One commit at a time, and one for all who wait for one: false when a commit begun after SEEN of them had been is over and
+ * went well, and the caller, who only wants its changes on the device, has nothing left to do. With a mutex alone five
+ * fsyncs at once were five commits, and who came last could lose its turn for 2.6 s.
+ */
+SYSCTL_DECL(_kern_darwin);
+static uint64_t rw_stat_commits, rw_stat_shared, rw_stat_us, rw_stat_us_max;
+SYSCTL_QUAD(_kern_darwin, OID_AUTO, apfs_commits, CTLFLAG_RD | CTLFLAG_LOCKED, &rw_stat_commits, "");
+SYSCTL_QUAD(_kern_darwin, OID_AUTO, apfs_commits_shared, CTLFLAG_RD | CTLFLAG_LOCKED, &rw_stat_shared, "");
+SYSCTL_QUAD(_kern_darwin, OID_AUTO, apfs_commit_us, CTLFLAG_RD | CTLFLAG_LOCKED, &rw_stat_us, "");
+SYSCTL_QUAD(_kern_darwin, OID_AUTO, apfs_commit_us_max, CTLFLAG_RW | CTLFLAG_LOCKED, &rw_stat_us_max, "");
+
+static bool
+rw_commit_enter(struct apfs_rwmount *rm, uint64_t seen, bool own)
+{
+	bool mine = true;
+
+	lck_mtx_lock(&rm->rm_cmtx);
+	for (;;) {
+		if (!own && rm->rm_commit_done > seen && !rm->rm_broken) {
+			rm->rm_commits_shared++;
+			rw_stat_shared++;
+			mine = false;
+			break;
+		}
+		if (lck_mtx_gate_try_close(&rm->rm_cmtx, &rm->rm_commit_gate) == KERN_SUCCESS) {
+			break;
+		}
+		(void)lck_mtx_gate_wait(&rm->rm_cmtx, &rm->rm_commit_gate, LCK_SLEEP_DEFAULT, THREAD_UNINT, TIMEOUT_WAIT_FOREVER);
+	}
+	lck_mtx_unlock(&rm->rm_cmtx);
+	return mine;
+}
+
+static void
+rw_commit_leave(struct apfs_rwmount *rm, uint64_t done)
+{
+	lck_mtx_lock(&rm->rm_cmtx);
+	if (done != 0) {
+		rm->rm_commit_done = done;
+	}
+	lck_mtx_gate_open(&rm->rm_cmtx, &rm->rm_commit_gate);
+	lck_mtx_unlock(&rm->rm_cmtx);
+}
+
+/*
  * The transaction committed and made live, no lock held. In two steps: under the lock (exclusive) the transaction is
  * closed and its writes gathered (apfs_w deferred), and the next one begins; then, the lock let go of, the writes go
  * out -- the flash's cache flushed, the superblock, flushed again -- so that what iOS does meanwhile waits for none of
@@ -469,16 +554,23 @@ rw_commit(struct apfs_rwmount *rm, bool push)
 		rw_push_written(rm);
 		(void)vnode_iterate(rm->rm_mp, 0, rw_push_cb, NULL);
 	}
-	lck_mtx_lock(&rm->rm_cmtx);
+	/* (what the caller changed was in the tree before this look at the count: a commit begun after it has it) */
+	const uint64_t seen = os_atomic_load(&rm->rm_commit_seq, acquire);
+	uint64_t number;
+
+	if (!rw_commit_enter(rm, seen, push)) {
+		return 0;
+	}
 	rw_lock(rm);
 	rm->rm_promised -= MIN(promised, rm->rm_promised);
 	if (rm->rm_broken || !rm->rm_dirty) {
 		error = rm->rm_broken ? EIO : 0;
 		rw_unlock(rm);
-		lck_mtx_unlock(&rm->rm_cmtx);
+		rw_commit_leave(rm, 0);
 		return error;
 	}
 	t0 = mach_absolute_time();
+	number = os_atomic_inc(&rm->rm_commit_seq, release);
 	rw_begin(rm);
 	error = apfs_wvol_flush(&rm->rm_v);
 	if (error == 0) {
@@ -498,7 +590,7 @@ rw_commit(struct apfs_rwmount *rm, bool push)
 		rm->rm_broken = true;
 		rm->rm_broken_why = "a commit";
 		rw_unlock(rm);
-		lck_mtx_unlock(&rm->rm_cmtx);
+		rw_commit_leave(rm, 0);
 		return error;
 	}
 	l = apfs_w_take_io(&rm->rm_w);
@@ -521,12 +613,15 @@ rw_commit(struct apfs_rwmount *rm, bool push)
 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 		rm->rm_commits++;
 		rm->rm_commit_us += ns / 1000;
+		rw_stat_commits++;
+		rw_stat_us += ns / 1000;
+		rw_stat_us_max = MAX(rw_stat_us_max, ns / 1000);
 		if (ns / 1000 > rm->rm_commit_us_max) {
 			rm->rm_commit_us_max = ns / 1000;
 		}
 	}
 	rw_unlock(rm);
-	lck_mtx_unlock(&rm->rm_cmtx);
+	rw_commit_leave(rm, error == 0 ? number : 0);
 	return error;
 }
 
@@ -1427,6 +1522,60 @@ apfs_rw_read(struct vnop_read_args *ap)
 	return cluster_read(vp, ap->a_uio, ubc_getsize(vp), ap->a_ioflag);
 }
 
+/* what goes to the device for each file (kern.darwin.apfs_writers): a table by inode, whoever finds no room is not in it */
+struct rw_writer { uint64_t ino, bytes, times, writes; uint32_t flags; char name[40]; };
+static struct rw_writer rw_writers[1024];
+
+static void
+rw_writer_note(struct apfs_rwnode *n, vnode_t vp, uint64_t bytes, uint32_t flags)
+{
+	for (uint32_t i = 0; i < 8; i++) {
+		struct rw_writer *w = &rw_writers[(n->n_id * 31 + i) & 1023];
+
+		if (w->ino == 0 && OSCompareAndSwap64(0, n->n_id, &w->ino)) {
+			const char *name = vnode_getname(vp);
+
+			if (name != NULL) {
+				strlcpy(w->name, name, sizeof(w->name));
+				vnode_putname(name);
+			}
+		}
+		if (w->ino == n->n_id) {
+			if (bytes == 0) {
+				os_atomic_inc(&w->writes, relaxed);
+				w->flags |= flags;
+				return;
+			}
+			os_atomic_add(&w->bytes, bytes, relaxed);
+			os_atomic_inc(&w->times, relaxed);
+			return;
+		}
+	}
+}
+
+static int
+rw_writers_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	extern uint64_t apfs_w_step_blocks[8];
+	char line[160];
+	int error = 0, n;
+
+	n = scnprintf(line, sizeof(line), "commits' blocks: chunk bitmaps %llu, chunk-info %llu, pool bitmap %llu, trees %llu, queues %llu, space manager %llu, maps and superblocks %llu\n",
+	    apfs_w_step_blocks[0], apfs_w_step_blocks[1], apfs_w_step_blocks[2], apfs_w_step_blocks[3], apfs_w_step_blocks[4], apfs_w_step_blocks[5], apfs_w_step_blocks[6]);
+	error = SYSCTL_OUT(req, line, n);
+	for (uint32_t i = 0; i < 1024 && error == 0; i++) {
+		struct rw_writer *w = &rw_writers[i];
+
+		if (w->bytes >= 1u << 20) {
+			n = scnprintf(line, sizeof(line), "%8llu KB %6llu times, %6llu write(2) %#x %llu %s\n", w->bytes >> 10, w->times, w->writes, w->flags, w->ino, w->name);
+			error = SYSCTL_OUT(req, line, n);
+		}
+	}
+	return error != 0 ? error : SYSCTL_OUT(req, "", 1);
+}
+SYSCTL_PROC(_kern_darwin, OID_AUTO, apfs_writers, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, rw_writers_sysctl, "A",
+    "what the commits write, and each file (over 1 MB) since the start");
+
 static int
 apfs_rw_write(struct vnop_write_args *ap)
 {
@@ -1477,6 +1626,7 @@ apfs_rw_write(struct vnop_write_args *ap)
 	if (ap->a_ioflag & IO_APPEND) {
 		uio_setoffset(uio, size);
 	}
+	rw_writer_note(apfs_tnode, vp, 0, (uint32_t)ap->a_ioflag);
 	off = uio_offset(uio);
 	end = off + uio_resid(uio);
 	lflag = ap->a_ioflag & ~(IO_TAILZEROFILL | IO_HEADZEROFILL | IO_NOZEROVALID | IO_NOZERODIRTY);
@@ -1605,6 +1755,10 @@ static int
 apfs_rw_strategy(struct vnop_strategy_args *ap)
 {
 	struct apfs_rwnode *apfs_tnode = NODE(buf_vnode(ap->a_bp));
+
+	if ((buf_flags(ap->a_bp) & B_READ) == 0) {
+		rw_writer_note(apfs_tnode, buf_vnode(ap->a_bp), buf_count(ap->a_bp), 0);
+	}
 
 	/* (buf_strategy takes the arguments, not the buffer: it maps the logical block with VNOP_BLOCKMAP if need be) */
 	uint64_t t0 = mach_absolute_time();

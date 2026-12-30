@@ -7,6 +7,47 @@
 
 #include "BoardGPU.h"
 
+/* What is pushed out of the cache for the GPU, by whose it is, and the surfaces among it: said with the rest (metal_fps) */
+static struct {
+	uint64_t client, surface, host, other;
+	struct { uint32_t sid, width, height, times, same, seen; uint64_t bytes; } s[8];
+	bool note(uint32_t sid, uint32_t width, uint32_t height, uint64_t bytes, bool same, bool seen) {
+		for (auto & e : s) {
+			if (e.sid == sid || e.times == 0) {
+				e.sid = sid; e.width = width; e.height = height; e.bytes = bytes;
+				e.times++; e.same += same; e.seen += seen;
+				break;
+			}
+		}
+		return true;
+	}
+	void say(uint32_t n) {
+		IOLog("DarwinGPU: out of the cache a submission: %llu KB of surfaces, %llu of programs' memory, %llu of host buffers, %llu others\n",
+		    surface / 1024 / n, client / 1024 / n, host / 1024 / n, other / 1024 / n);
+		for (auto & e : s) {
+			if (e.times != 0) {
+				IOLog("DarwinGPU:   surface %u, %ux%u, %llu KB: named %u times, unchanged %u, mapped %u\n", e.sid, e.width, e.height,
+				    e.bytes / 1024, e.times, e.same, e.seen);
+			}
+		}
+		client = surface = host = other = 0;
+		for (auto & e : s) {
+			e.times = e.same = e.seen = 0;
+		}
+	}
+} gPushed;
+
+extern "C" bool darwin_display_other_waits(const void * surface);        /* MiniIOMobileFramebuffer.cpp */
+/* sysctl kern.shown_wait_ms, kern.shown_late (bsd/dev/board/adreno_a610.c) */
+/*
+ * sysctl kern.push_server_ms: how long a surface whose seed has not moved stays unpushed when the window server names it,
+ * mapped by it or not. It reads what the programs drew and writes none without a lock, and a lock moves the seed at both
+ * its ends: 27 MB of surfaces nobody had written went out of the cache with every frame, 7 ms of the 8 a frame has
+ * (sapphire, YouTube's page in Safari). 0: as before.
+ */
+extern "C" { uint32_t darwin_push_server_ms = 1000; }
+extern "C" { uint32_t darwin_shown_wait_ms = 250, darwin_shown_late, darwin_shown_long; }
+
 /* ---- submissions, and pixels shown for a test ---- */
 
 IOReturn
@@ -17,7 +58,8 @@ DarwinGPUUserClient::submit(struct msm_gem_submit * request)
 	uint64_t addresses[GPU_SUBMIT_CMDS];
 	uint32_t words[GPU_SUBMIT_CMDS], count = 0;
 	uint64_t began, nanos, again;
-	bool cleaned;
+	uint64_t seldom;
+	bool cleaned, server;
 	IOReturn ret = kIOReturnBadArgument;
 
 	if (request->nr_cmds == 0 || request->nr_cmds > GPU_SUBMIT_CMDS || request->nr_bos == 0 || request->nr_bos > GPU_SUBMIT_BOS) {
@@ -45,10 +87,19 @@ DarwinGPUUserClient::submit(struct msm_gem_submit * request)
 	 * and when that is the display's driver knows: slept until then, not looked for every 100 us -- the window server
 	 * waits so for 13 ms of every frame of a 60 Hz animation.
 	 */
-	uint64_t shownUntil;
+	uint64_t shownUntil, shownMost;
+	bool shownPast;
 
+	/*
+	 * Past GPU_SHOWN_WAIT_MS it still waits, up to darwin_shown_wait_ms, while another frame is on its way to the panel: that
+	 * one takes this surface off it once the GPU has drawn it, which takes more than 30 ms where frames are heavy (the
+	 * notification center pulled down on the Adreno 610). Drawn into all the same, the surface on the panel showed the new
+	 * frame's first pass, the wallpaper with no icons on it: a flash.
+	 */
 	clock_interval_to_deadline(GPU_SHOWN_WAIT_MS, NSEC_PER_MSEC, &shownUntil);
-	for (uint32_t waited = 0; waited == 0 || mach_absolute_time() < shownUntil; waited++) {
+	clock_interval_to_deadline(MAX(darwin_shown_wait_ms, (uint32_t) GPU_SHOWN_WAIT_MS), NSEC_PER_MSEC, &shownMost);
+	shownPast = false;
+	for (uint32_t waited = 0;; waited++) {
 		const void * surface = NULL;
 		bool reading = false;
 
@@ -65,6 +116,16 @@ DarwinGPUUserClient::submit(struct msm_gem_submit * request)
 		}
 		if (waited == 1) {
 			gGPUStat.shownWaits++;
+		}
+		const uint64_t shownNow = mach_absolute_time();
+
+		if (waited != 0 && shownNow >= shownUntil && (shownNow >= shownMost || !darwin_display_other_waits(surface))) {
+			darwin_shown_late++;
+			break;
+		}
+		if (shownNow >= shownUntil && !shownPast) {
+			shownPast = true;
+			darwin_shown_long++;
 		}
 		IOLockUnlock(gGPULock);
 		if (waited != 0) {
@@ -94,6 +155,11 @@ DarwinGPUUserClient::submit(struct msm_gem_submit * request)
 	began = mach_absolute_time();
 	cleaned = gpuCleaned();
 	nanoseconds_to_absolutetime(GPU_PUSH_AGAIN_MS * NSEC_PER_MSEC, &again);
+	nanoseconds_to_absolutetime(NSEC_PER_SEC, &seldom);
+	server = !fYields && darwin_push_server_ms != 0;
+	if (server) {
+		nanoseconds_to_absolutetime((uint64_t) darwin_push_server_ms * NSEC_PER_MSEC, &again);
+	}
 	if (++fFlushes == 0) {
 		fFlushes = 1;
 	}
@@ -121,7 +187,14 @@ DarwinGPUUserClient::submit(struct msm_gem_submit * request)
 				}
 				b->seed = s->snapshotSeed;
 				b->pushed = began;
-			} else if (seed == b->seed && !b->seen && began - b->pushed < again) {
+			} else if (s->scanoutPhys != 0 && seed == b->seed && b->pushed != 0 && began - b->pushed < seldom) {
+				/*
+				 * A frame for the panel, which the GPU alone draws: the window server has it mapped, and never writes it
+				 * without a lock. 6 MB pushed out for nothing with every frame (the lock drops what a reader is not to see).
+				 */
+				continue;
+			} else if (gPushed.note(s->sid, 0, 0, b->size, seed == b->seed, b->seen) &&
+			    seed == b->seed && (!b->seen || server) && began - b->pushed < again) {
 				continue;
 			} else {
 				b->seed = seed;
@@ -131,6 +204,7 @@ DarwinGPUUserClient::submit(struct msm_gem_submit * request)
 			/* the client's own pages are ordinary memory: out of the cache every time, by their physical addresses */
 			pushPhysical(b->memory, 0, b->size);
 			gGPUStat.flushed += b->size;
+			gPushed.client += b->size;
 			continue;
 		} else if (!(b->flags & GPU_BUFFER_HOST) && (!b->seen || !(gGPUCached || cleaned))) {
 			continue;               /* (a kDarwinHost buffer is the program's cached memory: pushed out every time) */
@@ -147,6 +221,7 @@ DarwinGPUUserClient::submit(struct msm_gem_submit * request)
 			}
 			continue;
 		}
+		(b->surface != NULL ? gPushed.surface : b->flags & GPU_BUFFER_HOST ? gPushed.host : gPushed.other) += b->flushSize ? b->flushSize : b->size;
 		darwin_gpu_to_memory(b->kernel, b->flushSize ? b->flushSize : b->size);
 		gGPUStat.flushed += b->flushSize ? b->flushSize : b->size;
 	}
@@ -293,6 +368,7 @@ DarwinGPUUserClient::submit(struct msm_gem_submit * request)
 			    flushing / NSEC_PER_USEC / gGPUStat.submissions, gGPUStat.dropped >> 10, gGPUStat.drops,
 			    dropping / NSEC_PER_USEC);
 		}
+		gPushed.say(gGPUStat.submissions);
 		IOLog("DarwinGPU: buffers: %u made in %llu us each, %u kept ones given again (%llu MB kept)\n", gGPUStat.made,
 		    gGPUStat.made ? making / NSEC_PER_USEC / gGPUStat.made : 0, gGPUStat.given_again, fKeptBytes >> 20);
 		IOLog("DarwinGPU: %u submissions in %llu ms: %u command buffers and %u buffers named, %llu KB out of the cache "

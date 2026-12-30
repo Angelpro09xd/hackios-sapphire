@@ -1016,7 +1016,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	return error;
  }
  
-@@ -6724,16 +7016,155 @@ bad:
+@@ -6724,16 +7016,161 @@ bad:
   * Note:	The argument and environment vectors are user space pointers
   *		to arrays of user space pointers.
   */
@@ -1052,6 +1052,9 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	const char *name, *p = exec_inject_conf;
 +	size_t namelen, used;
 +	bool any = false;
++	/* (the bundle's own program, .../Name.app/Name, not one of its extensions') */
++	const char *app = imgp->ip_strings != NULL ? strnstr(imgp->ip_strings, ".app/", MAXPATHLEN) : NULL;
++	bool in_app = app != NULL && strchr(app + 5, '/') == NULL;
 +
 +	if (*p == 0 || imgp->ip_ndp == NULL) {
 +		return false;
@@ -1077,6 +1080,9 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +
 +			while (*p != 0 && *p != ' ' && *p != ';') {
 +				p++;
++			}
++			if (!matched && in_app && (size_t)(p - word) == 5 && strncmp(word, "*.app", 5) == 0) {
++				matched = true;         /* "*.app": the program of any application (the tweak loader) */
 +			}
 +			if (!matched && (size_t)(p - word) == namelen && namelen != 0 && liblen != 0 &&
 +			    strncmp(word, name, namelen) == 0) {
@@ -1172,7 +1178,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/*
  	 * Adjust space reserved for the path name by however much padding it
  	 * needs. Doing this here since we didn't know if this would be a 32-
-@@ -6897,6 +7328,113 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6897,6 +7334,135 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -1264,6 +1270,28 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			}
 +		}
 +	}
++	/*
++	 * Metal's switch to go on believing its cache of compiled libraries after a start of the phone (boot-arg
++	 * fs_cache_reuse=0: as without it, each start makes them all again, some 30 s of a core).
++	 */
++	{
++		static int reuse = -1;
++
++		if (reuse < 0) {
++			int asked = 1;
++
++			PE_parse_boot_argn("fs_cache_reuse", &asked, sizeof(asked));
++			reuse = asked;
++		}
++		if (reuse && exec_add_user_string(imgp, CAST_USER_ADDR_T("FS_CACHE_REUSE_ON_REBOOT=1"), UIO_SYSSPACE, TRUE) == 0) {
++			if (imgp->ip_argspace < new_ptr_size) {
++				error = E2BIG;
++				goto bad;
++			}
++			imgp->ip_argspace -= new_ptr_size;
++			imgp->ip_envc++;
++		}
++	}
 +	/* ... and one for everybody when the logs are wanted on the console (see exec_applog_path) */
 +	if (exec_applog_oslog(imgp)) {
 +		/* Darwin 26's libsystem_trace also wants ACTIVITY_LOG_STDERR (mkjobs.py's STDERR_LOG) */
@@ -1286,7 +1314,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -7789,11 +8327,33 @@ handle_mac_transition:
+@@ -7789,11 +8355,33 @@ handle_mac_transition:
  	 * Also, ensure we always see a modified identity version (rdar://129775819).
  	 */
  	int previous_pid_version = proc_get_ro(p)->p_idversion;
@@ -1325,7 +1353,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	task_set_uniqueid(proc_task(p));
  
  	/*
-@@ -8085,6 +8645,20 @@ load_init_program(proc_t p)
+@@ -8085,6 +8673,20 @@ load_init_program(proc_t p)
  	(void) memorystatus_init_at_boot_snapshot();
  #endif /* CONFIG_MEMORYSTATUS */
  
@@ -1346,7 +1374,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  #if DEBUG || DEVELOPMENT
  	/* Check for boot-arg suffix first */
  	char launchd_suffix[64];
-@@ -8767,6 +9341,11 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -8767,6 +9369,11 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  done:
@@ -1407,6 +1435,35 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
  #if DEVELOPMENT || DEBUG
  	/*
  	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.
+@@ -2084,6 +2109,28 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 		subcode = ut->uu_subcode;
+ 		etype = ut->uu_exception;
+ 
++		/* no crash reporter runs in this system: where the program died goes to the kernel's log (addresses of this boot) */
++		{
++			static uint32_t caidas;                 /* (a program that dies as often as it is started does not fill the log) */
++			uintptr_t bt[24];
++			struct backtrace_user_info btinfo = BTUINFO_INIT;
++			char line[24 * 13 + 1];
++			unsigned int n = 0, at = 0;
++
++			if (OSIncrementAtomic((SInt32 *)&caidas) < 400) {
++				n = backtrace_user(bt, 24, NULL, &btinfo);
++				line[0] = 0;
++				for (unsigned int i = 0; i < n && at < sizeof(line) - 1; i++) {
++					at += scnprintf(line + at, sizeof(line) - at, " %lx", (unsigned long)(bt[i] & 0xfffffffffful));
++				}
++				extern uint64_t caida_lr(void);
++				printf("caida: %s[%d] lr %llx signal %d, exception %d code 0x%llx 0x%llx, reason %d/0x%llx %s:%s\n", proc_best_name(p), proc_getpid(p), caida_lr() & 0xfffffffffull,
++				    WTERMSIG(rv), ut->uu_exception, (uint64_t)ut->uu_code, (uint64_t)ut->uu_subcode,
++				    PROC_HAS_EXITREASON(p) ? p->p_exit_reason->osr_namespace : 0, PROC_HAS_EXITREASON(p) ? p->p_exit_reason->osr_code : 0ull,
++				    PROC_HAS_EXITREASON(p) && exit_reason_get_string_desc(p->p_exit_reason) ? exit_reason_get_string_desc(p->p_exit_reason) : "", line);
++			}
++		}
++
+ 		/* Defualt to EXC_CRASH if the exception is not an EXC_RESOURCE or EXC_GUARD */
+ 		if (etype != EXC_RESOURCE && etype != EXC_GUARD) {
+ 			etype = EXC_CRASH;
 diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 --- a/bsd/kern/kern_memorystatus.c
 +++ b/bsd/kern/kern_memorystatus.c

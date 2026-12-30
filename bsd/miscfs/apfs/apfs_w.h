@@ -26,7 +26,7 @@
 #include "apfs_lib.h"
 #include "apfs_format.h"
 
-#define APFS_W_HASH     1024            /* buckets of the transaction's block table (a power of two) */
+#define APFS_W_HASH     8192            /* buckets of the transaction's block table (a power of two) */
 
 /* A block the transaction has: read, or made, and changed (dirty: written at the commit) */
 struct apfs_wblk {
@@ -118,7 +118,7 @@ struct apfs_w {
 	 */
 	uint64_t          moves;
 	/* the blocks of the transaction */
-	struct apfs_wblk *hash[APFS_W_HASH];
+	struct apfs_wblk **hash;                /* APFS_W_HASH buckets */
 	struct apfs_wblk *blocks;               /* the one used last; the list goes on to the least lately used */
 	struct apfs_wblk *blocks_tail;
 	/*
@@ -128,8 +128,9 @@ struct apfs_w {
 	void            (*cache_lock)(void *ctx);
 	void            (*cache_unlock)(void *ctx);
 	void             *cache_ctx;
-	uint64_t          nblocks, ndirty;      /* blocks held, and of them to be written at the commit */
+	uint64_t          nblocks, ndirty, nfresh; /* blocks held, and of them to be written at the commit, and allocated in the transaction */
 	uint64_t          hint;                 /* where the last allocation ended: the next looks from there */
+	uint64_t          no_run;               /* no free run as long as this since a block was last given back; 0: not known */
 	/*
 	 * Deferred commits (apfs_w_set_deferred): a commit builds the transaction's writes in PENDING and does no I/O;
 	 * the caller writes them (apfs_w_io_write, without whatever lock guards W) and says so (apfs_w_io_done). Blocks

@@ -93,7 +93,7 @@ SOC_SCHEMA = {
     'platform': {'io_base': (U64, False), 'io_size': (U64, False), 'gic_dist': (U64, True), 'gic_redist': (U64, True),
                  'gic_redist_size': (U64, False), 'gic_redist_stride': (U64, False), 'uart': (U64, False),
                  'ufs': (U64, False), 'ufs_irq': (int, False),
-                 'cores': (int, True), 'core_shift': (int, True), 'small_cores': (int, False),
+                 'cores': (int, True), 'core_shift': (int, True), 'small_cores': (int, False), 'cluster_cores': (int, False),
                  'psci': (('smc', 'hvc'), True), 'timeout_scale': (int, False)},
     'clocks': {'gcc': (int, True), 'gcc_disp_ahb_cbcr': (int, False), 'dispcc': (int, False),
                'dispcc_mdss_gdscr': (int, False), 'dispcc_mdss_ahb_cbcr': (int, False),
@@ -1338,6 +1338,7 @@ def platforms_text(socs, boards):
                    f'.cores = {platform["cores"]}', f'.core_shift = {platform["core_shift"]}',
                    f'.timeout_scale = {platform.get("timeout_scale", 0)}',
                    f'.small_cores = {platform.get("small_cores", 0):#x}',
+                   f'.cluster_cores = {platform.get("cluster_cores", 0)}',
                    f'.fb_base = {loader.get("fb_base", 0):#010x}']
         own = board.get('storage')
         if own:

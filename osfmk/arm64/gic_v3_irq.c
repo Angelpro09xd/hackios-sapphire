@@ -76,7 +76,8 @@
 
 #define GIC_SGI_SIGNAL          0           /* cpu_signal(): another processor wants this one's attention */
 #define GIC_SGI_STOP            1           /* psci_smp_stop_here(): the system is going back to the boot loader */
-#define GIC_INTID_VTIMER        27          /* EL1 virtual timer PPI */
+static uint32_t gic_vtimer_intid = 27;      /* EL1 virtual timer PPI; boot-arg gic_vtimer (Qualcomm: 19) */
+#define GIC_INTID_VTIMER        gic_vtimer_intid
 #define GIC_INTID_SPI_MIN       32
 #define GIC_INTID_SPURIOUS_MIN  1020
 #define GIC_INTID_SPURIOUS_MOST 1023        /* 1020 to 1023 are no interrupt; above them there are others */
@@ -320,6 +321,10 @@ gic_v3_spi_count(uint32_t intid)
 	return 0;
 }
 
+static uint32_t gic_diag_taken, gic_diag_timer;
+static uint32_t gic_diag_init_en, gic_diag_init_grp, gic_diag_init_prio, gic_diag_init_mine, gic_diag_inits;
+static vm_offset_t gic_diag_init_gicr;
+
 static void
 gic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub, __unused int source)
 {
@@ -338,6 +343,10 @@ gic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub
 			break;
 		}
 		gic_active_iar[cpu] = iar | GIC_IAR_TAKEN;
+		gic_diag_taken++;
+		if (intid == GIC_INTID_VTIMER) {
+			gic_diag_timer++;
+		}
 
 		if (intid == GIC_INTID_VTIMER) {
 			/* same sequence as the FIQ path in sleh_fiq() */
@@ -503,7 +512,7 @@ gic_v3_irq_cpu_init(void)
 {
 	int cpu = cpu_number();
 	vm_offset_t gicr;
-	uint32_t mine = 1u << GIC_INTID_VTIMER;
+	uint32_t mine;
 
 	/*
 	 * (the device tree's node is read once, by the boot processor; the rest is done every time a
@@ -564,6 +573,15 @@ gic_v3_irq_cpu_init(void)
 		return;                 /* already set up, and not shut down since */
 	}
 
+	{
+		uint32_t asked = 0;
+
+		if (PE_parse_boot_argn("gic_vtimer", &asked, sizeof(asked)) && asked >= 16 && asked < 32) {
+			gic_vtimer_intid = asked;
+		}
+	}
+	mine = 1u << GIC_INTID_VTIMER;
+
 	/* System-register CPU interface */
 	__builtin_arm_wsr64("ICC_SRE_EL1", __builtin_arm_rsr64("ICC_SRE_EL1") | 1);
 	__builtin_arm_isb(ISB_SY);
@@ -597,20 +615,27 @@ gic_v3_irq_cpu_init(void)
 		mine |= sgis;
 	}
 
+	/* (gicorder: before the PPIs are enabled, not after) */
+	/* Distributor: affinity routing, Group 1 enabled (normally already so) */
+	uint32_t ctlr = gic_read32(gicd_base + GICD_CTLR);
+	if ((ctlr & (GICD_CTLR_ENABLE_G1NS | GICD_CTLR_ARE_NS)) != (GICD_CTLR_ENABLE_G1NS | GICD_CTLR_ARE_NS)) {
+		gic_write32(gicd_base + GICD_CTLR, ctlr | GICD_CTLR_ENABLE_G1NS | GICD_CTLR_ARE_NS | 1u);
+		while (gic_read32(gicd_base + GICD_CTLR) & GICD_CTLR_RWP) {
+			/* wait for the write to take effect */
+		}
+	}
+
 	/* Virtual timer PPI (and those): Group 1 (IRQ), default priority, enabled */
 	gic_write32(gicr + GICR_IGROUPR0, gic_read32(gicr + GICR_IGROUPR0) | mine);
 	gic_write32(gicr + GICR_IGRPMODR0, gic_read32(gicr + GICR_IGRPMODR0) & ~mine);
 	*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_INTID_VTIMER)) = GIC_PRIORITY_DEFAULT;
 	gic_write32(gicr + GICR_ISENABLER0, mine);
-
-	/* Distributor: affinity routing, Group 1 enabled (normally already so) */
-	uint32_t ctlr = gic_read32(gicd_base + GICD_CTLR);
-	if ((ctlr & (GICD_CTLR_ENABLE_G1NS | GICD_CTLR_ARE_NS)) != (GICD_CTLR_ENABLE_G1NS | GICD_CTLR_ARE_NS)) {
-		gic_write32(gicd_base + GICD_CTLR, ctlr | GICD_CTLR_ENABLE_G1NS | GICD_CTLR_ARE_NS);
-		while (gic_read32(gicd_base + GICD_CTLR) & GICD_CTLR_RWP) {
-			/* wait for the write to take effect */
-		}
-	}
+	gic_diag_init_en = gic_read32(gicr + GICR_ISENABLER0);
+	gic_diag_init_grp = gic_read32(gicr + GICR_IGROUPR0);
+	gic_diag_init_prio = *(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_INTID_VTIMER));
+	gic_diag_init_mine = mine;
+	gic_diag_init_gicr = gicr;
+	gic_diag_inits++;
 
 	/*
 	 * CPU interface: accept all priorities, no preemption grouping, Group 1 on. And no priority
@@ -628,6 +653,68 @@ gic_v3_irq_cpu_init(void)
 	ml_install_interrupt_handler(NULL, 0, NULL, gic_irq_handler, NULL);
 	kprintf("gic: v3, distributor %p, cpu %d's redistributor %p, virtual timer on PPI %d\n",
 	    (void *)gicd_base, cpu, (void *)gicr, GIC_INTID_VTIMER);
+}
+
+/* (sapphire: is the timer's interrupt made, pending, enabled, let through? One line.) */
+void gic_v3_irq_diag(void);
+void
+gic_v3_irq_diag(void)
+{
+	vm_offset_t gicr = gicr_cpu_base[cpu_number()];
+	char line[400];
+	extern void loader_log_line(const char *);
+
+	snprintf(line, sizeof(line), "gicdiag: taken %u timer %u; DAIF %llx ISR %llx; CNTV_CTL %llx CVAL-CNT %lld CNTKCTL %llx; "
+	    "en %x pend %x act %x grp %x mod %x prio %x; GICD_CTLR %x WAKER %x; SRE %llx PMR %llx GRPEN1 %llx HPPIR1 %llx RPR %llx\n",
+	    gic_diag_taken, gic_diag_timer, __builtin_arm_rsr64("DAIF"), __builtin_arm_rsr64("ISR_EL1"),
+	    __builtin_arm_rsr64("CNTV_CTL_EL0"),
+	    (long long)(__builtin_arm_rsr64("CNTV_CVAL_EL0") - __builtin_arm_rsr64("CNTVCT_EL0")),
+	    __builtin_arm_rsr64("CNTKCTL_EL1"),
+	    gic_read32(gicr + GICR_ISENABLER0), gic_read32(gicr + GICR_SGI_BASE + 0x0200), gic_read32(gicr + GICR_SGI_BASE + 0x0300),
+	    gic_read32(gicr + GICR_IGROUPR0), gic_read32(gicr + GICR_IGRPMODR0),
+	    *(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_INTID_VTIMER)),
+	    gic_read32(gicd_base + GICD_CTLR), gic_read32(gicr + GICR_WAKER),
+	    __builtin_arm_rsr64("ICC_SRE_EL1"), __builtin_arm_rsr64("ICC_PMR_EL1"), __builtin_arm_rsr64("ICC_IGRPEN1_EL1"),
+	    __builtin_arm_rsr64("ICC_HPPIR1_EL1"), __builtin_arm_rsr64("ICC_RPR_EL1"));
+	loader_log_line(line);
+	{
+		uint64_t el = 0;
+		uint32_t before, after, grp, grpa;
+		uint8_t pr;
+
+		__asm__ volatile ("mrs %0, CurrentEL" : "=r" (el));
+		before = gic_read32(gicr + GICR_ISENABLER0);
+		grp = gic_read32(gicr + GICR_IGROUPR0);
+		if ((before & (1u << GIC_INTID_VTIMER)) == 0) {
+			loader_log_line("gicdiag: the timer's interrupt was NOT enabled: forced now\n");
+			gic_write32(gicr + GICR_IGROUPR0, 0xffffffff);
+			*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_INTID_VTIMER)) = GIC_PRIORITY_DEFAULT;
+			gic_write32(gicr + GICR_ISENABLER0, 1u << GIC_INTID_VTIMER);
+		}
+		pr = *(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_INTID_VTIMER));
+		after = gic_read32(gicr + GICR_ISENABLER0);
+		grpa = gic_read32(gicd_base + 0x0084);
+		snprintf(line, sizeof(line), "gicdiag2: vt %u EL %llx MPIDR %llx gicr +%lx TYPER %llx RCTLR %x; en %x -> %x grp %x prio %x; D: TYPER %x IIDR %x grp1 %x en1 %x; HPPIR1 %llx\n",
+		    GIC_INTID_VTIMER, el, __builtin_arm_rsr64("MPIDR_EL1"), (unsigned long)(gicr - gicr_base),
+		    *(volatile uint64_t *)(gicr + GICR_TYPER), gic_read32(gicr), before, after, grp, pr,
+		    gic_read32(gicd_base + 0x0004), gic_read32(gicd_base + 0x0008), grpa, gic_read32(gicd_base + 0x0104),
+		    __builtin_arm_rsr64("ICC_HPPIR1_EL1"));
+		loader_log_line(line);
+		snprintf(line, sizeof(line), "gicdiag4: at init (%u times): mine %x en %x grp %x prio %x gicr %s\n", gic_diag_inits,
+		    gic_diag_init_mine, gic_diag_init_en, gic_diag_init_grp, gic_diag_init_prio, gic_diag_init_gicr == gicr ? "same" : "OTHER");
+		loader_log_line(line);
+		for (int i = 0; i < 8; i += 4) {
+			vm_offset_t r = gicr_base + (vm_offset_t)i * 0x20000;
+
+			snprintf(line, sizeof(line), "gicdiag3: r%d T %llx W %x en %x pend %x; r%d en %x pend %x; r%d en %x pend %x; r%d en %x pend %x\n",
+			    i, *(volatile uint64_t *)(r + GICR_TYPER), gic_read32(r + GICR_WAKER),
+			    gic_read32(r + GICR_ISENABLER0), gic_read32(r + GICR_SGI_BASE + 0x0200),
+			    i + 1, gic_read32(r + 0x20000 + GICR_ISENABLER0), gic_read32(r + 0x20000 + GICR_SGI_BASE + 0x0200),
+			    i + 2, gic_read32(r + 0x40000 + GICR_ISENABLER0), gic_read32(r + 0x40000 + GICR_SGI_BASE + 0x0200),
+			    i + 3, gic_read32(r + 0x60000 + GICR_ISENABLER0), gic_read32(r + 0x60000 + GICR_SGI_BASE + 0x0200));
+			loader_log_line(line);
+		}
+	}
 }
 
 #endif /* GENERIC_GIC_V3_IRQ */

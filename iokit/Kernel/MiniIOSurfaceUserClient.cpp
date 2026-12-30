@@ -790,6 +790,13 @@ IOSurfaceRootUserClient::methodSetValue(IOExternalMethodArguments * args, const 
 
 		if (array->getCount() == 2 && key != NULL) {
 			s->values->setObject(key, array->getObject(0));         /* [value, key] */
+			if (key->isEqualTo("DarwinTiled")) {
+				OSNumber * as = OSDynamicCast(OSNumber, array->getObject(0));
+
+				if (as == NULL || !MiniIOSurfaceTiled(s, as->unsigned64BitValue())) {
+					s->values->removeObject(key);           /* (what the asker reads back) */
+				}
+			}
 			ret = kIOReturnSuccess;
 		} else if (array->getCount() == 1 && all != NULL) {
 			s->values->merge(all);                                   /* [all the values] */

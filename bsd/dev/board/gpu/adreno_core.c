@@ -138,6 +138,9 @@ adreno_step_core_space(void)
 	 * run unprivileged, then cannot write into the ring or forge a fence. Off by default until a phone has run with it.
 	 */
 	PE_parse_boot_argn("gpu_private", &private, sizeof(private));
+	if (adreno_a610) {
+		stream1 = private = 0;          /* one match has both of its streams, and there is no CP_APRIV_CNTL */
+	}
 	kernels = private ? PTE_GMU : PTE_CORE;
 	if (private) {
 		printf("adreno: gpu_private=1: the ring and the fences are the core's privileged accesses' alone\n");
@@ -327,6 +330,9 @@ adreno_step_core_start(void)
 	put64(&adreno_core, "uche_write_range_max", UCHE_WRITE_RANGE_MAX, 0x0001ffffffffffc0ull);
 	put64(&adreno_core, "uche_trap_base", UCHE_TRAP_BASE, 0x0001fffffffff000ull);
 	put64(&adreno_core, "uche_write_thru_base", UCHE_WRITE_THRU_BASE, 0x0001fffffffff000ull);
+	if (adreno_a610) {
+		adreno_a610_core_registers();
+	} else {
 	put(&adreno_core, "uche_filter_cntl", UCHE_FILTER_CNTL, 0x804);
 	put(&adreno_core, "uche_cache_ways", UCHE_CACHE_WAYS, 0x4);
 	put(&adreno_core, "cp_roq_thresholds_2", CP_ROQ_THRESHOLDS_2, 0x02000140);
@@ -357,6 +363,7 @@ adreno_step_core_start(void)
 	put(&adreno_core, "rbbm_gbif_client_qos_cntl", RBBM_GBIF_CLIENT_QOS_CNTL, 0);
 	put(&adreno_core, "cp_apriv_cntl", CP_APRIV_CNTL, 1u << 6 | 1u << 5 | 1u << 3 | 1u << 2 | 1u << 1);
 	put(&adreno_core, "rb_dbg_eco_cntl", RB_DBG_ECO_CNTL, 0x04100000);     /* Mesa's value for this GPU */
+	}
 	/*
 	 * adreno_blind=1: the command processor is started with its microcode at an address where
 	 * nothing is. All it can do then is ask the SMMU for it, and the SMMU's record of the refusal
@@ -369,7 +376,9 @@ adreno_step_core_start(void)
 	get(&adreno_core, "cp_sqe_instr_base", CP_SQE_INSTR_BASE);
 	get(&adreno_core, "cp_rb_base", CP_RB_BASE);
 	get(&adreno_core, "cp_rb_cntl", CP_RB_CNTL);
-	get(&adreno_core, "cp_apriv_cntl", CP_APRIV_CNTL);
+	if (!adreno_a610) {
+		get(&adreno_core, "cp_apriv_cntl", CP_APRIV_CNTL);
+	}
 	get(&adreno_core, "rbbm_status", RBBM_STATUS);
 
 	announce(blind ? "start the 3D core's command processor with its microcode nowhere" :
@@ -493,7 +502,7 @@ adreno_step_frame(void)
 	}
 	adreno_ring_command(CP_SET_MARKER, 1);
 	adreno_ring(12);                               /* "2D blits follow" */
-	adreno_ring_register(RB_CCU_CNTL, 0x10000004); /* Mesa's for this GPU when it draws straight into memory */
+	adreno_ring_register(RB_CCU_CNTL, adreno_a610 ? 0x01000001 : 0x10000004); /* Mesa's for this GPU when it draws straight into memory */
 	ring_fill(0, 800, 255, 128, 0);         /* orange */
 	ring_fill(800, 1600, 255, 255, 255);
 	ring_fill(1600, TARGET_HEIGHT, 0, 128, 255);

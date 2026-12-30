@@ -497,6 +497,320 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 }
 
+/*
+ * The Redmi Note 13's (sm6225) battery: a PM7250B's gauge (QG, 0x4800) and charger (SMB5, 0x1000 to 0x13ff) on SPMI
+ * slave 2, read here with nothing in between: no loader's cache and no audio DSP. As the iOS 16 port's 0206 to 0328:
+ * the start is Android's own percent while it is fresh (the gauge's SDAM, 0xb100, stamped with the PM6125's RTC), else
+ * the cell's open-circuit curve at the voltage with the current's drop taken out; from then on the charge is counted.
+ * Reads, and one write: qg_input_limit(). Boot-arg battery=1 (0, or absent: off).
+ */
+#include "mmio.h"
+#include "spmi.h"
+
+#define QG_CAPACITY_UAH         (5020ll * 1000)
+#define QG_POLL_MS              2000
+
+static struct darwin_spmi qg_arb;
+
+/* `n' registers from sid's address on; false when the PMIC did not answer */
+static bool
+qg_read(unsigned sid, unsigned address, uint8_t *bytes, unsigned n)
+{
+	static struct { uint16_t id; int channel; } known[8];
+	const uint16_t id = (uint16_t)(sid << 8 | address >> 8);
+	const char *problem;
+	unsigned slot;
+
+	for (slot = 0; slot < 8 && known[slot].id != id && known[slot].id != 0; slot++) {
+	}
+	if (slot == 8) {
+		return false;
+	}
+	if (known[slot].id == 0) {
+		known[slot].channel = darwin_spmi_find(&qg_arb, id, NULL);
+		known[slot].id = id;
+	}
+	if (known[slot].channel < 0) {
+		return false;
+	}
+	darwin_spmi_lock();
+	problem = darwin_spmi_read(darwin_spmi_observer(&qg_arb, (uint32_t)known[slot].channel), (uint8_t)address, bytes, n);
+	darwin_spmi_unlock();
+	return problem == NULL;
+}
+
+static bool
+qg_word(unsigned address, uint16_t *value)
+{
+	uint8_t b[2];
+
+	if (!qg_read(2, address, b, 2)) {
+		return false;
+	}
+	*value = (uint16_t)(b[0] | b[1] << 8);
+	return true;
+}
+
+/* hundredths of a percent at that open-circuit voltage: the 25 C column of the phone's device tree (guanyu, 5000 mAh) */
+static int
+qg_curve(int mv)
+{
+	static const uint16_t volts[] = { 3000, 3325, 3474, 3563, 3625, 3671, 3696, 3704, 3709, 3720, 3736, 3753, 3766, 3778, 3789,
+		                          3797, 3806, 3816, 3829, 3844, 3860, 3879, 3892, 3909, 3932, 3962, 3985, 4004, 4041, 4083,
+		                          4129, 4178, 4230, 4282, 4331, 4377, 4422, 4452, 4495 };
+	static const uint8_t soc[] = { 0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 40, 44, 48, 50, 52, 54, 56,
+		                       58, 60, 64, 68, 72, 76, 80, 84, 88, 92, 96, 98, 100 };
+	const unsigned n = sizeof(soc);
+
+	_Static_assert(sizeof(volts) / sizeof(volts[0]) == sizeof(soc), "the curve");
+	if (mv <= volts[0]) {
+		return 0;
+	}
+	for (unsigned i = 1; i < n; i++) {
+		if (mv < volts[i]) {
+			return soc[i - 1] * 100 + (mv - volts[i - 1]) * (soc[i] - soc[i - 1]) * 100 / (volts[i] - volts[i - 1]);
+		}
+	}
+	return 10000;
+}
+
+/* Android's percent, from the gauge's SDAM, when it is no older than ten minutes; -1 otherwise */
+static int
+qg_androids(int *temperature_tenths)
+{
+	uint8_t valid, soc, temp[2], when[4], magic[4], now[4];
+	uint32_t stamp, clock;
+
+	if (!qg_read(2, 0xb146, &valid, 1) || !qg_read(2, 0xb147, &soc, 1) || !qg_read(2, 0xb148, temp, 2) ||
+	    !qg_read(2, 0xb154, when, 4) || !qg_read(2, 0xb180, magic, 4) || !qg_read(0, 0x6048, now, 4)) {
+		printf("battery: the gauge's SDAM or the RTC does not answer\n");
+		return -1;
+	}
+	memcpy(&stamp, when, 4);
+	memcpy(&clock, now, 4);
+	printf("battery: Android's gauge left %u%% (valid %u, magic %02x%02x%02x%02x), %d s ago\n", soc, valid, magic[3], magic[2],
+	    magic[1], magic[0], (int)(clock - stamp));
+	if (valid != 1 || magic[0] != 0x78 || magic[1] != 0x56 || magic[2] != 0x34 || magic[3] != 0x12 || soc > 100 ||
+	    clock < stamp || clock - stamp > 600) {
+		return -1;
+	}
+	*temperature_tenths = (int16_t)(temp[0] | temp[1] << 8);
+	return soc;
+}
+
+/*
+ * The charger comes up in "USB 5/1" mode (USBIN_ICL_OPTIONS, 0x1366, bit 0 clear): 500 mA from any source, less than
+ * iOS spends. With the bit set, as Linux's smb5 leaves it, the limit follows the source the hardware detects (a
+ * computer's port 500 mA, a wall charger's more). The iOS 16 port's 0242. Boot-arg battery_charge=0: left alone.
+ */
+static void
+qg_input_limit(void)
+{
+	static int mode = -1;
+	uint8_t was = 0, now = 0;
+	const char *problem;
+	vm_offset_t out;
+	bool ours = false;
+	int channel;
+
+	if (mode < 0) {
+		uint32_t on = 1;
+
+		PE_parse_boot_argn("battery_charge", &on, sizeof(on));
+		mode = on != 0;
+	}
+	if (mode == 0 || !qg_read(2, 0x1366, &was, 1) || (was & 1)) {
+		return;
+	}
+	channel = darwin_spmi_find(&qg_arb, 0x213, &ours);
+	if (channel < 0 || !ours || (out = darwin_spmi_map_write(&qg_arb, (uint32_t)channel)) == 0) {
+		printf("battery: the charger's input channel is not ours: its limit stays\n");
+		mode = 0;
+		return;
+	}
+	darwin_spmi_lock();
+	problem = darwin_spmi_write(out, 0x66, was | 1);
+	darwin_spmi_unlock();
+	(void)qg_read(2, 0x1366, &now, 1);
+	printf("battery: the charger's input limit is the hardware's now: %#x -> %#x%s%s\n", was, now, problem ? ": " : "",
+	    problem ? problem : "");
+	if (problem != NULL || !(now & 1)) {
+		mode = 0;                       /* (not every two seconds) */
+	}
+}
+
+static void
+qg_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	static const uint16_t volts_at[] = { 0x48c0, 0x4880, 0x4890, 0x4870 }, amps_at[] = { 0x48c2, 0x4882, 0x48a0, 0x4872 };
+	uint64_t then = 0, began = mach_absolute_time();
+	int64_t charge = -1;
+	int shown = -1, resistance = 150, before_mv = 0, before_ma = 0, temperature = 250;
+	unsigned still = 0, full_looks = 0, light = 0, failed = 0;
+	uint16_t last_v = 0, last_i = 0;
+	bool from_android = false;
+
+	for (unsigned look = 0;; look++) {
+		uint8_t subtype = 0, usb = 0, path = 0, charger = 0, error = 0, jeita = 0;
+		uint16_t v = 0, i = 0;
+		struct darwin_battery_state state;
+		uint64_t now, ns;
+		int mv = 0, ma = 0, ocv, curve, target, which;
+		bool external, charging, full, live, amps;
+
+		if (look != 0) {
+			delay_for_interval(QG_POLL_MS, NSEC_PER_MSEC);
+		}
+		if (!qg_read(2, 0x1310, &usb, 1) || !qg_read(2, 0x110b, &path, 1) || !qg_read(2, 0x1006, &charger, 1) ||
+		    !qg_read(2, 0x1007, &error, 1) || !qg_read(2, 0x100d, &jeita, 1) || !qg_read(2, 0x4805, &subtype, 1)) {
+			battery_failures++;
+			if (failed++ % 100 == 0) {
+				printf("battery: the PM7250B does not answer\n");
+			}
+			continue;
+		}
+		/* the newest sample; the average of the gauge's S2; its FIFO; the one taken at power on */
+		for (which = 0; which < 4; which++) {
+			if (qg_word(volts_at[which], &v) && v != 0 && v != 0x8000) {
+				mv = (int)((uint64_t)v * 194637 / 1000000);
+				if (mv >= 2800 && mv <= 4600) {
+					break;
+				}
+			}
+		}
+		if (which == 4) {
+			battery_failures++;
+			if (failed++ % 100 == 0) {
+				printf("battery: the gauge has no voltage (raw %#x)\n", v);
+			}
+			continue;
+		}
+		amps = (subtype == 3 || subtype == 4) && qg_word(amps_at[which], &i) && i != 0x8000;
+		if (amps) {
+			/* (the gauge's is less than 0 while charging: Darwin's is more) */
+			ma = (int)(-((int64_t)(int16_t)i * (subtype == 3 ? 152588 : 305176)) / 1000000);
+		}
+		external = (usb & 0x10) != 0;
+		qg_input_limit();
+		charging = external && (path & 0x11) == 0x11 && !(path & 0x40) && (charger & 7) >= 1 && (charger & 7) <= 4 &&
+		    !(error & 2) && !(jeita & 0x0c);
+		full_looks = external && (charger & 7) == 5 && !(error & 2) ? full_looks + 1 : 0;
+		full = full_looks >= 3;
+
+		/* the cell's resistance, learnt from steps of the load */
+		if (amps && before_mv != 0) {
+			const int di = ma - before_ma, dv = mv - before_mv;
+
+			if ((di >= 300 || di <= -300) && dv != 0 && (di > 0) == (dv > 0)) {
+				const int r = dv * 1000 / di;
+
+				if (r >= 50 && r <= 500) {
+					resistance += (r - resistance) / 8;
+				}
+			}
+		}
+		before_mv = amps ? mv : 0;
+		before_ma = ma;
+		ocv = mv - ma * resistance / 1000;
+		curve = qg_curve(ocv);
+
+		now = mach_absolute_time();
+		still = v == last_v && i == last_i ? still + 1 : 0;
+		last_v = v;
+		last_i = i;
+		live = amps && which < 3 && still < 30;
+		if (charge < 0) {
+			int android = qg_androids(&temperature);
+
+			from_android = android >= 0;
+			charge = QG_CAPACITY_UAH * (from_android ? android * 100 : curve) / 10000;
+			printf("battery: PM7250B: %d mV at %d mA (registers %#x), %d mV open: %d.%02d%% by the curve; starting from %s\n", mv, ma,
+			    volts_at[which], ocv, curve / 100, curve % 100, from_android ? "Android's" : "that");
+		} else {
+			const int64_t off = QG_CAPACITY_UAH * curve / 10000 - charge;
+			bool settling;
+
+			absolutetime_to_nanoseconds(now - then, &ns);
+			if (live && ns <= 30 * NSEC_PER_SEC) {
+				charge += (int64_t)ma * (int64_t)(ns / NSEC_PER_MSEC) / 3600;
+			}
+			absolutetime_to_nanoseconds(now - began, &ns);
+			settling = !from_android && ns < 300 * NSEC_PER_SEC;
+			light = live && ma > -150 && ma < 150 ? light + 1 : 0;
+			if (!live) {
+				charge += off / 30;             /* (no gauge at work: the curve is all there is) */
+			} else if (settling && ma > -400 && ma < 400) {
+				charge += off / 15;
+			} else if (light >= 60 && (off > QG_CAPACITY_UAH * 3 / 100 || off < -QG_CAPACITY_UAH * 3 / 100)) {
+				charge += off / 900;
+			}
+			if (!external && mv < 3450 && charge > QG_CAPACITY_UAH * 3 / 100) {
+				charge -= (charge - QG_CAPACITY_UAH * 3 / 100) / 10;
+			}
+		}
+		then = now;
+		charge = full ? QG_CAPACITY_UAH : charge < 0 ? 0 : charge > QG_CAPACITY_UAH ? QG_CAPACITY_UAH : charge;
+		target = (int)((charge * 100 + QG_CAPACITY_UAH / 2) / QG_CAPACITY_UAH);
+		target = target >= 100 && !full ? 99 : target == 0 && mv > 3500 ? 1 : target;
+		if (shown < 0 || full) {
+			shown = target;
+		} else if (target != shown) {
+			/* (a point a look the way the current goes; against it only when it is clearly off, a point a minute) */
+			const bool with = !live || (target > shown) == (ma > 0);
+			const int gap = target > shown ? target - shown : shown - target;
+
+			if (with || (gap >= 2 && look % 30 == 0)) {
+				shown += target > shown ? 1 : -1;
+			}
+		}
+
+		memset(&state, 0, sizeof(state));
+		state.percent_hundredths = (battery_shown_override <= 100 ? (int)battery_shown_override : shown) * 100;
+		state.voltage_uv = mv * 1000;
+		state.current_ua = ma * 1000;
+		state.temperature_hundredths = temperature > -400 && temperature < 1000 ? temperature * 10 : 2500;
+		state.present = 1;
+		state.external = external;
+		state.status = !external ? 2 : full ? 4 : charging ? 1 : 3;
+		state.charge_uah = (int32_t)charge;
+		state.full_uah = (int32_t)QG_CAPACITY_UAH;
+		state.design_uah = 5000 * 1000;
+		state.usb_type = external ? 1 : 0;
+		darwin_battery_report(&state);
+		if (look % 60 == 0) {
+			printf("battery: %d%% (%lld uAh), %d mV, %d mA, %d mOhm; port %#x path %#x charger %#x error %#x: %s\n", shown,
+			    (long long)charge, mv, ma, resistance, usb, path, charger, error,
+			    full ? "full" : charging ? "charging" : external ? "on a charger, not charging" : "on the battery");
+		}
+	}
+}
+
+/* true: this board's battery is that one (started, or left off by the boot-arg) */
+static bool
+qg_init(void)
+{
+	const struct darwin_board *board = darwin_board();
+	uint32_t enabled = 0;
+	thread_t thread;
+
+	if (board == NULL || strcmp(board->soc, "sm6225") != 0) {
+		return false;
+	}
+	PE_parse_boot_argn("battery", &enabled, sizeof(enabled));
+	PE_parse_boot_argn("battery_shown", &battery_shown_override, sizeof(battery_shown_override));
+	if (enabled == 0) {
+		return true;
+	}
+	if (!darwin_spmi_map(&qg_arb)) {
+		printf("battery: no PMIC arbiter this driver knows\n");
+		return true;
+	}
+	if (kernel_thread_start(qg_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
+	return true;
+}
+
 void
 darwin_battery_init(void)
 {
@@ -505,6 +819,7 @@ darwin_battery_init(void)
 	vm_offset_t page;
 	thread_t thread;
 
+	if (qg_init()) return;
 	if (!darwin_board_has(DARWIN_HAS_BATTERY_UEFI)) return;
 	if (!PE_parse_boot_argn("battery", &enabled, sizeof(enabled)) || !enabled) return;
 	PE_parse_boot_argn("battery_shown", &battery_shown_override, sizeof(battery_shown_override));

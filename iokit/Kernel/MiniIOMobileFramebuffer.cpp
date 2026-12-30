@@ -11,6 +11,74 @@
  */
 
 #include "MiniIOMobileFramebuffer.h"
+
+extern "C" uint32_t darwin_shown_wait_ms;                /* BoardGPUSubmit.cpp */
+extern "C" uint32_t darwin_stale_shown;
+uint32_t darwin_stale_shown;                            /* sysctl kern.stale_shown */
+
+/* kern.darwin.reel: every frame given to the panel, one pixel of 4x4, while recording (207x448 of 4 bytes, 16 bytes before each) */
+#define REEL_W 207u
+#define REEL_H 448u
+#define REEL_ONE (16u + REEL_W * REEL_H * 4u)
+#define REEL_FRAMES 240u
+extern "C" { uint8_t * darwin_reel; uint32_t darwin_reel_count = REEL_FRAMES; void darwin_cache_drop(const void * start, size_t size); }
+
+/*
+ * kern.darwin.pace: when each frame was given to the panel and a sum of 40 x 26 of its pixels, the last PACE_FRAMES of them, while
+ * switched on: how evenly the picture moves, for a hundredth of what the reel costs (some 0.1 ms a frame, no pictures).
+ */
+#define PACE_FRAMES 2048u
+extern "C" { uint32_t darwin_pace_on, darwin_pace_count; uint64_t darwin_pace[PACE_FRAMES][2]; }
+
+static void
+paceTake(MiniIOSurface * s)
+{
+	uint64_t now, sum = 0xcbf29ce484222325ull;
+
+	if (darwin_pace_on == 0 || darwin_pace_count >= PACE_FRAMES || s->kpixels == NULL ||
+	    s->info.allocSize < (uint64_t) s->info.bytesPerRow * s->info.height) {
+		return;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+	for (uint32_t y = 0; y < 40; y++) {
+		const uint8_t * row = s->kpixels + (size_t) (y * s->info.height / 40 + 7) * s->info.bytesPerRow;
+
+		for (uint32_t x = 0; x < 26; x++) {
+			const uint32_t * at = (const uint32_t *) (const void *) (row + (((size_t) x * s->info.bytesPerRow / 26 + 20 + y * 12) % (s->info.bytesPerRow - 4) & ~3ull));
+
+			darwin_cache_drop(at, 4);
+			sum = (sum ^ *at) * 0x100000001b3ull;
+		}
+	}
+	darwin_pace[darwin_pace_count][0] = now;
+	darwin_pace[darwin_pace_count][1] = sum;
+	darwin_pace_count++;
+}
+
+static void
+reelTake(MiniIOSurface * s)
+{
+	const uint32_t n = darwin_reel_count;
+	uint8_t * to;
+
+	if (darwin_reel == NULL || n >= REEL_FRAMES || s->kpixels == NULL || s->info.width < REEL_W * 4 || s->info.height < REEL_H * 4 ||
+	    s->info.bytesPerRow < REEL_W * 16 || s->info.allocSize < (uint64_t) s->info.bytesPerRow * REEL_H * 4) {
+		return;
+	}
+	to = darwin_reel + (size_t) n * REEL_ONE;
+	absolutetime_to_nanoseconds(mach_absolute_time(), (uint64_t *) (void *) to);
+	((uint32_t *) (void *) to)[2] = (uint32_t) s->sid;
+	to += 16;
+	for (uint32_t y = 0; y < REEL_H; y++, to += REEL_W * 4) {
+		const uint32_t * from = (const uint32_t *) (const void *) (s->kpixels + (size_t) y * 4 * s->info.bytesPerRow);
+
+		darwin_cache_drop(from, REEL_W * 16);   /* (the GPU's writing is not seen through this processor's cache) */
+		for (uint32_t x = 0; x < REEL_W; x++) {
+			((uint32_t *) (void *) to)[x] = from[x * 4];
+		}
+	}
+	darwin_reel_count = n + 1;
+}
 #if DARWIN_GSI
 #include "../../osfmk/gsi/gsi_gpu.h"
 extern "C" uint32_t gsi_display_frame(void);
@@ -954,8 +1022,10 @@ IOMobileFramebuffer::flipStart(void)
 	fPipePhys = board->display.scanout_pipe;
 	fCtlPhys = board->display.ctl0;
 	fIntfPhys = board->display.intf;
-	/* (the interface's number in CTL_INTF_FLUSH: DPU 7's interfaces 0x1000 apart from 0x34000 in the display block) */
-	fIntfIndex = (board->display.intf & 0xfffff) >= 0x34000 ? ((board->display.intf & 0xfffff) - 0x34000) >> 12 : 1;
+	/* (the interface's number in CTL_INTF_FLUSH: DPU 7's interfaces 0x1000 apart from 0x34000 in the display block; before it
+	 * they are 0x800 apart from 0x6b000: 1 for the first DSI's) */
+	fIntfIndex = (board->display.intf & 0xfffff) >= 0x6b000 ? ((board->display.intf & 0xfffff) - 0x6b000) >> 11 :
+	    (board->display.intf & 0xfffff) >= 0x34000 ? ((board->display.intf & 0xfffff) - 0x34000) >> 12 : 1;
 	if (fPipeRegs == NULL || fCtlRegs == NULL) {
 		IOLog("MiniIOMobileFramebuffer: flipping: the pipe's or the control path's registers not mapped: off\n");
 		return;
@@ -1200,6 +1270,60 @@ IOMobileFramebuffer::pipeWrite(uint32_t offset, uint32_t value, const char * nam
 }
 
 /*
+ * What the pipe's pixels are: as the firmware left it, BGRA in rows (AS 0), or the GPU's compressed tiles (MiniIOSurface.h, tiledAs),
+ * red first as it stores them whatever a texture's name says. As Linux's dpu_hw_sspp_setup_format has it, for a controller whose
+ * GPU writes UBWC 1.0 with the highest bank bit 14 (msm_mdss.c, sm6115_data); its register of the whole block is written once.
+ */
+#define SSPP_SRC2_ADDR          0x1c
+#define SSPP_UBWC_ERROR         0x138
+void
+IOMobileFramebuffer::pipeFormat(uint64_t as)
+{
+	static const uint32_t at[6] = { 0x28, 0x30, 0x34, 0x38, 0x44, 0x48 };   /* the other strides, format, order, op mode, UBWC, fetch */
+	static bool saved;
+
+	if (as == fPipeTiled) {
+		return;
+	}
+	if (!saved) {
+		const uint32_t mdss = fPipePhys & ~0xfffffu;
+		volatile uint32_t * const block = (volatile uint32_t *) mapPhysical(mdss, 0x1000, kIOMapInhibitCache);
+
+		for (unsigned i = 0; i < 6; i++) {
+			darwin_mmio_watch("the scanout pipe (its format)", fPipePhys + at[i]);
+			fFormatSaved[i] = fPipeRegs[at[i] / 4];
+			darwin_mmio_watch(NULL, 0);
+		}
+		saved = true;
+		if (block != NULL) {
+			darwin_mmio_watch("the display block's UBWC_STATIC", mdss + 0x144);
+			const uint32_t was = block[0x144 / 4];
+
+			block[0x144 / 4] = 0x11f;
+			darwin_mmio_watch(NULL, 0);
+			IOLog("MiniIOMobileFramebuffer: scanout: compressed frames (tiles at %#llx, pitch %llu, flags' %llu); the pipe was: strides %#x format "
+			    "%#x order %#x op %#x ubwc %#x fetch %#x, the block's ubwc %#x\n", as & 0xffffff, as >> 24 & 0xffff, as >> 40 & 0xffff,
+			    fFormatSaved[0], fFormatSaved[1], fFormatSaved[2], fFormatSaved[3], fFormatSaved[4], fFormatSaved[5], was);
+		}
+	}
+	if (as == 0) {
+		for (unsigned i = 0; i < 6; i++) {
+			pipeWrite(at[i], fFormatSaved[i], "the pipe's format, the firmware's");
+		}
+		pipeWrite(SSPP_SRC2_ADDR, 0, "the pipe's flags");
+	} else {
+		pipeWrite(0x28, (uint32_t) (as >> 40 & 0xffff), "the flags' stride");
+		pipeWrite(0x30, 2u << 30 | 0xffu | 1u << 8 | 3u << 9 | 3u << 12 | 1u << 17, "the format, compressed");
+		pipeWrite(0x34, 3u << 24 | 1u << 16 | 0u << 8 | 2u, "the order of components");
+		pipeWrite(0x38, fFormatSaved[3] | 1u, "the op mode, compressed");
+		pipeWrite(0x44, 1u << 31 | 1u | 1u << 8 | 1u << 4, "ubwc static");
+		pipeWrite(0x48, 0x87u | 1u << 18, "fetch config");
+		pipeWrite(SSPP_UBWC_ERROR, 1u << 31, "ubwc error status");
+	}
+	fPipeTiled = as;
+}
+
+/*
  * The pipe set to fetch S, the window server's surface (its own size and stride), and to stretch it to the panel with its
  * scaler: what Linux's dpu_plane writes for an RGB plane scaled up (_dpu_plane_setup_scaler3, dpu_hw_setup_scaler3) --
  * bilinear, the phase steps the source's size over the panel's in 21 fractional bits, the default preload, the pixel
@@ -1209,11 +1333,13 @@ IOMobileFramebuffer::pipeWrite(uint32_t offset, uint32_t value, const char * nam
 void
 IOMobileFramebuffer::pipeScaled(MiniIOSurface * s)
 {
-	const uint32_t w = s->info.width, h = s->info.height, stride = s->info.bytesPerRow;
+	const uint64_t as = s->tiledAs;
+	const uint32_t w = s->info.width, h = s->info.height, stride = as != 0 ? (uint32_t) (as >> 24 & 0xffff) : s->info.bytesPerRow;
 	const uint32_t stepX = (uint32_t) (((uint64_t) 1 << 21) * w / fPanelWidth), stepY = (uint32_t) (((uint64_t) 1 << 21) * h / fPanelHeight);
 	/* enable, Y/RGB filter bilinear (3 << 16), blend (bit 31), not a DX format (bit 14), alpha on (bit 10) filtered bilinear (1 << 29) */
 	const uint32_t op = 1u | 3u << 16 | 1u << 31 | 1u << 14 | 1u << 10 | 1u << 29;
 
+	pipeFormat(as);
 	if (fPipeScaled && w == fScaledW && h == fScaledH && stride == fScaledStride) {
 		return;
 	}
@@ -1251,6 +1377,7 @@ IOMobileFramebuffer::pipeScaled(MiniIOSurface * s)
 void
 IOMobileFramebuffer::pipeUnscaled(void)
 {
+	pipeFormat(0);
 	if (!fPipeScaled) {
 		return;
 	}
@@ -1534,6 +1661,10 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address)
 	return;
 #endif
 	pipeScaled(held);
+	if (held->tiledAs != 0) {
+		pipeWrite(SSPP_SRC2_ADDR, (uint32_t) address, "the frame's flags");
+		address += held->tiledAs & 0xffffff;
+	}
 	fFlushMask = 1u << fFlipBit | (fFlushExtra & planeFlush(~0u));
 	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, address, 1u << fFlipBit | fFlushExtra, fIntfIndex);
 	fFlushExtra = 0;
@@ -1654,10 +1785,75 @@ darwin_display_poll_settle(void)
 	}
 }
 
+/* whether a frame that is not SURFACE is on its way to the panel (a swap queued or being shown, or flushed and not taken yet) */
+bool
+IOMobileFramebuffer::otherWaits(const void * surface)
+{
+	bool waits = false;
+
+	IOLockLock(fSwapLock);
+	for (unsigned i = 0; i < fSwapsWaiting && !waits; i++) {
+		const MiniIOSurface * s = fSwapSurfaces[(fSwapFirst + i) % SWAP_QUEUE][0];
+
+		waits = s != NULL && s != surface;
+	}
+	IOLockUnlock(fSwapLock);
+	return waits || (fPendingSurface != NULL && fPendingSurface != surface);
+}
+
+extern "C" bool
+darwin_display_other_waits(const void * surface)
+{
+	return gFlipping != NULL && gFlipping->otherWaits(surface);
+}
+
 extern "C" uint32_t
 darwin_display_settle_us(const void * surface)
 {
 	return gFlipping != NULL ? gFlipping->flipDueUs(surface) : 0;
+}
+
+/*
+ * The sum the controller's mixer makes of the pixels it sends the panel (its MISR, dpu_hw_util.c's dpu_hw_setup_misr): OUT[0] over a
+ * frame, OUT[1] over a later one -- the same while the picture is --, OUT[2] what the pipe says of the compressed tiles it has read
+ * (its error status), OUT[3] whether they are compressed. The one way here to tell that the panel is sent the picture that was drawn.
+ */
+bool
+IOMobileFramebuffer::panelSum(uint32_t out[4])
+{
+	const uint32_t mixer = (fPipePhys & ~0xfffffu) + 0x1000 + planeMixerAt(0);
+	static volatile uint32_t * regs;
+
+	if (fFlipCount == 0 || fPipeRegs == NULL) {
+		return false;
+	}
+	if (regs == NULL) {
+		regs = (volatile uint32_t *) mapPhysical(mixer, 0x1000, kIOMapInhibitCache);
+	}
+	if (regs == NULL) {
+		return false;
+	}
+	darwin_mmio_watch("the mixer's MISR", mixer + 0x310);
+	for (unsigned i = 0; i < 2; i++) {
+		regs[0x310 / 4] = 1u << 10;
+		__builtin_arm_dsb(0xf);
+		regs[0x310 / 4] = 1u | 1u << 8 | 1u << 31;
+		__builtin_arm_dsb(0xf);
+		IOSleep(60);
+		out[i] = regs[0x314 / 4];
+	}
+	regs[0x310 / 4] = 0;
+	darwin_mmio_watch("the pipe's UBWC error status", fPipePhys + 0x138);
+	out[2] = fPipeRegs[0x138 / 4];
+	darwin_mmio_watch(NULL, 0);
+	out[3] = fPipeTiled != 0;
+	return true;
+}
+
+extern "C" bool
+darwin_panel_sum(uint32_t out[4])
+{
+	return gFlipping != NULL && gFlipping->panelSum(out);
 }
 
 extern "C" void
@@ -2331,6 +2527,9 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	bool filter = gFilter != 0;
 	RowJob job;
 
+	if (s->tiledAs != 0) {
+		return true;            /* (nothing a processor reads) */
+	}
 	if (sw <= 0 || sh <= 0) {
 		sx = sy = 0;
 		sw = (int32_t) s->info.width;
@@ -2597,6 +2796,7 @@ IOMobileFramebuffer::planesShow(struct plane_plan * plan, MiniIOSurface * scanne
 	planeAlpha(&fPlaneWrites, fPlaneFirst);
 	planeStack(&fPlaneWrites, &fPlaneChip, fPlaneMixer, pipes, plan->count);
 	planeWrites(&fPlaneWrites);
+	fPipeTiled = 0;                 /* (planeAlpha: rows again) */
 	fFlushExtra = planeFlush(added) | planeMixerFlush(fPlaneMixer);
 	if (!fPlanesUp && fStatPlanes == 0 && fPlaneChecks == 0) {
 		IOLog("MiniIOMobileFramebuffer: planes: the first frame of %u layers, the window server's the %u. from below, blended by the display "
@@ -2615,6 +2815,7 @@ IOMobileFramebuffer::planesDown(void)
 		return;
 	}
 	planeWrites(&fPlaneBack);
+	fPipeTiled = 0;
 	fFlushExtra = planeMixerFlush(fPlaneMixer);
 	fPlanesUp = false;
 	fPlaneGrace = 2;
@@ -2871,7 +3072,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			continue;
 		}
 		s->everShown = true;
-		(void) MiniIOSurfaceGiven(s, SWAP_NEW_MS);
+		(void) MiniIOSurfaceGiven(s, MAX(darwin_shown_wait_ms, (uint32_t) SWAP_NEW_MS));
 		for (slot = 0; slot < SHOWN_SLOTS && fShown[slot].sid != s->sid; slot++) {
 		}
 		if (slot < SHOWN_SLOTS && fShown[slot].drawn == s->drawn && s->drawn != 0) {
@@ -2884,6 +3085,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			fStatStale++;
 			if (s->drawn == fShown[slot].drawn) {
 				fStatStaleShown++;
+				darwin_stale_shown++;
 			}
 		}
 		if (slot == SHOWN_SLOTS) {
@@ -2933,6 +3135,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			IOLockUnlock(fSwapLock);
 			return;
 		}
+	}
+	if (surfaces[0] != NULL && (fShowFresh & 1u) != 0) {
+		reelTake(surfaces[0]);
+		paceTake(surfaces[0]);
 	}
 	fStatWaiting += mach_absolute_time() - began;
 	began = ready = mach_absolute_time();
@@ -3062,6 +3268,13 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		flipSettle();
 		if (fFlipCount != 0) {
 			scanned = scanoutOf(swap, surfaces, &scannedAt);
+			/* (compressed, it cannot be drawn here: shown by itself, whatever is beside it) */
+			for (unsigned i = 0; i < SWAP_LAYERS && scanned == NULL; i++) {
+				if (surfaces[i] != NULL && surfaces[i]->tiledAs != 0) {
+					scanned = surfaces[i];
+					scannedAt = MiniIOSurfaceScanoutAddress(scanned);
+				}
+			}
 			if (scanned == NULL || gPlanes == 2) {
 				planes = planesOf(swap, surfaces, &plan) && planesDraw(&plan, surfaces);
 			}

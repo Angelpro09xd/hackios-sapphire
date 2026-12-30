@@ -193,6 +193,14 @@ darwin_rtc_init(void)
 	read_at = mach_absolute_time();
 	count_at_boot = seconds;
 	have_count = true;
+	{
+		/* boot-arg rtc_offset=SECONDS: the time of day is the count and that */
+		uint32_t offset = 0;
+
+		if (PE_parse_boot_argn("rtc_offset", &offset, sizeof(offset)) && offset > 1000000000u) {
+			clock_set_calendar_microtime((clock_sec_t)seconds + offset, 0);
+		}
+	}
 	clock_get_calendar_microtime(&calendar, &micro);
 	say("rtc: %s (slave %u, registers %#x, channel %u, type %#x) reads %u s%s; the calendar reads %lu, %ld s more: "
 	    "hw.rtc_seconds\n", name, id >> 8, (id & 0xff) << 8, channel, kind[0], seconds,

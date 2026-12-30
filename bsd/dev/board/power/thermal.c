@@ -232,6 +232,8 @@ read_table(unsigned d)
 	}
 }
 
+extern void darwin_a610_held(bool held);
+
 static void
 apply(uint32_t s)
 {
@@ -251,6 +253,12 @@ apply(uint32_t s)
 		}
 	}
 	darwin_backlight_set_cap(th_backlight_cap(s, most, 600));
+	/* (sapphire's GPU has no GMU to follow darwin_thermal_step(): told; from half way on, and until nothing is held back) */
+	if (s == 0) {
+		darwin_a610_held(false);
+	} else if (2 * s >= most) {
+		darwin_a610_held(true);
+	}
 }
 
 #define PERIOD_MS       1000

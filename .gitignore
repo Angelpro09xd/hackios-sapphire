@@ -32,6 +32,7 @@ userland/darwin/userland/obj27/
 # device packages brought in with tools/device.py: they are kept on the devices branch, not here
 /pexpert/boards/*/
 !/pexpert/boards/_template/
+!/pexpert/boards/sapphire/
 !/pexpert/boards/qemu-virt/
 /devices/
 qemu-kernel.log
@@ -62,3 +63,9 @@ qemu-kernel.log
 
 # ath11k text taken out at build time (tools/mk-wlfw.sh)
 /bsd/dev/board/net/wlfw_ath11k.h
+
+# a phone's own firmware as headers (sapphire/tools/mkfirmware.py, sapphire/docs/FIRMWARE.md): never published
+/bsd/dev/board/gpu/adreno_a610_fw.h
+/bsd/dev/board/media/sapphire_camera_tables.h
+/iokit/Kernel/arm/ipa_fws.h
+/sapphire/out/

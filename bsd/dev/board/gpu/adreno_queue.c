@@ -101,6 +101,9 @@ darwin_adreno_core_mhz(void)
 	if (!adreno_is.kept || !adreno_is.core_on) {
 		return 0;
 	}
+	if (adreno_a610) {
+		return adreno_core_khz / 1000;          /* (what it was set to) */
+	}
 	hz = adreno_measure(GPUCC_DEBUG_GX_GFX3D);
 	return hz == MEASURE_FAILED ? 0 : (hz + 500000) / 1000000;
 }
@@ -115,8 +118,10 @@ darwin_gpu_parameter(uint32_t which, uint64_t *value)
 	}
 	if (adreno_profile == NULL) { return false; }
 	switch (which) {
-	case 0x01:                              /* GPU_ID: none, the chip ID says it */
 	case 0x06:                              /* GMEM_BASE */
+		*value = adreno_a610 ? 0x100000 : 0;
+		return true;
+	case 0x01:                              /* GPU_ID: none, the chip ID says it */
 	case 0x08:                              /* PP_PGTABLE */
 	case 0x09:                              /* FAULTS */
 	case 0x0a:                              /* SUSPENDS */
@@ -142,10 +147,10 @@ darwin_gpu_parameter(uint32_t which, uint64_t *value)
 		*value = adreno_profile->highest_bank_bit;
 		return true;
 	case 0x12:                              /* UBWC_SWIZZLE */
-		*value = 6;
+		*value = adreno_a610 ? 7 : 6;
 		return true;
 	case 0x13:                              /* MACROTILE_MODE */
-		*value = 1;
+		*value = adreno_a610 ? 0 : 1;
 		return true;
 	case 0x0e:                              /* VA_START */
 	case 0x0f:                              /* VA_SIZE */
@@ -321,6 +326,15 @@ gx_on(const char *when)
 	uint32_t status;
 
 	if (adreno_is.core_lost) {
+		return false;
+	}
+	if (adreno_a610) {
+		if (adreno_a610_ready()) {
+			return true;
+		}
+		adreno_is.core_lost = true;
+		printf("adreno: gpu: THE 3D CORE HAS LOST ITS POWER OR CLOCK (%s, submission %u): gx_gdscr %#x\n", when, gpu_fence,
+		    rd(adreno_gpucc.base + GPUCC_GX_GDSCR));
 		return false;
 	}
 	status = rd(adreno_gmu.base + GMU_SPTPRAC_PWR_CLK_STATUS);
@@ -545,11 +559,15 @@ darwin_gpu_recover(void)
 	bringup.new_from = ~0u;
 
 	wr(adreno_core.base + CP_SQE_CNTL, 3);
-	wr(adreno_gmu.base + GMU_PWR_COL_KEEPALIVE, 1);
+	if (!adreno_a610) {
+		wr(adreno_gmu.base + GMU_PWR_COL_KEEPALIVE, 1);
+	}
 	if (!adreno_core_bus_halt(true)) {
 		/* (a reset pulled while the bus still has the core's transactions under way leaves the SMMU waiting for good) */
 		printf("adreno: gpu: the core's bus did not say it had halted: not reset, the GPU is not waited for again\n");
-		wr(adreno_gmu.base + GMU_PWR_COL_KEEPALIVE, 0);        /* (so that the slumber at the end is not refused for it) */
+		if (!adreno_a610) {
+			wr(adreno_gmu.base + GMU_PWR_COL_KEEPALIVE, 0);        /* (so that the slumber at the end is not refused for it) */
+		}
 		return false;
 	}
 	wr(adreno_core.base + RBBM_SW_RESET_CMD, 1);
@@ -567,9 +585,13 @@ darwin_gpu_recover(void)
 	 * does not start rather than as writes that never arrived. Hence also the status word in the
 	 * line below: its bits are exactly those writes.
 	 */
-	fence_status = rd(adreno_gmu.base + GMU_AHB_FENCE_STATUS);
-	wr(adreno_gmu.base + GMU_AHB_FENCE_STATUS_CLR, 7);
-	wr(adreno_gmu.base + GMU_AO_AHB_FENCE_CTRL, 0);
+	fence_status = adreno_a610 ? 0 : rd(adreno_gmu.base + GMU_AHB_FENCE_STATUS);
+	if (!adreno_a610) {
+		wr(adreno_gmu.base + GMU_AHB_FENCE_STATUS_CLR, 7);
+	}
+	if (!adreno_a610) {
+		wr(adreno_gmu.base + GMU_AO_AHB_FENCE_CTRL, 0);
+	}
 	/*
 	 * Where the ring stands is the core's word for it: a position left over from before would
 	 * have it fetch words it has run already, or words of a submission that is being given up.
@@ -581,17 +603,21 @@ darwin_gpu_recover(void)
 	wr(adreno_core.base + RBBM_INT_CLEAR_CMD, rd(adreno_core.base + RBBM_INT_0_STATUS));    /* so that what is reported next is this core's */
 	printf("adreno: gpu: the 3D core's half has been reset: status %#x, interrupts %#x, ring at %u; the GMU sees it busy: "
 	    "%#x, and powered: %#x (bits 6 and 7 clear); it had dropped writes of ours: %#x\n", rd(adreno_core.base + RBBM_STATUS),
-	    rd(adreno_core.base + RBBM_INT_0_STATUS), adreno_ring_at, rd(adreno_gmu.base + GMU_AO_GPU_CX_BUSY_STATUS),
-	    rd(adreno_gmu.base + GMU_SPTPRAC_PWR_CLK_STATUS), fence_status);
+	    rd(adreno_core.base + RBBM_INT_0_STATUS), adreno_ring_at, adreno_a610 ? 0 : rd(adreno_gmu.base + GMU_AO_GPU_CX_BUSY_STATUS),
+	    adreno_a610 ? 0 : rd(adreno_gmu.base + GMU_SPTPRAC_PWR_CLK_STATUS), fence_status);
 
-	if (!adreno_step_core_start() || !adreno_step_core_commands()) {
+	if (!adreno_step_core_start() || (adreno_a610 && !adreno_a610_zap_resume()) || !adreno_step_core_commands()) {
 		printf("adreno: gpu: THE 3D CORE DOES NOT TAKE COMMANDS AGAIN after the reset: it is given up for this run, as it "
 		    "would have been with gpu_recover=0\n");
-		wr(adreno_gmu.base + GMU_PWR_COL_KEEPALIVE, 0);
+		if (!adreno_a610) {
+			wr(adreno_gmu.base + GMU_PWR_COL_KEEPALIVE, 0);
+		}
 		adreno_quiet = true;
 		return false;
 	}
-	wr(adreno_gmu.base + GMU_PWR_COL_KEEPALIVE, 0);
+	if (!adreno_a610) {
+		wr(adreno_gmu.base + GMU_PWR_COL_KEEPALIVE, 0);
+	}
 	adreno_quiet = true;                           /* (cx_ready() measures a clock, and measure_quietly() ends by clearing this) */
 
 	/*

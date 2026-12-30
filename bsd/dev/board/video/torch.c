@@ -839,6 +839,7 @@ darwin_torch_init(void)
 void
 darwin_torch_quiesce(void)
 {
+	{ extern void sapphire_torch_quiesce(void); sapphire_torch_quiesce(); }
 	uint8_t module = 0xff, channels = 0xff, target = 0xff;
 
 	if (level < 2 || flash.write == 0) {

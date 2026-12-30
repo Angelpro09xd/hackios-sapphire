@@ -301,12 +301,38 @@ darwin_display_scan_video(void)
 	return scan_ready && scan_video;
 }
 
+/* the sm6225: the firmware leaves the display block's clocks on, and nothing here turns them off (their registers' places
+ * in its clock controllers are not described: they are neither read nor written) */
+static bool
+firmware_clocks(void)
+{
+	const struct darwin_board *board = darwin_board();
+
+	return board != NULL && board->soc != NULL && strcmp(board->soc, "sm6225") == 0;
+}
+
 bool
 darwin_display_scan_start(void)
 {
 	uint32_t clock;
 
 	if (scan_ready) {
+		return true;
+	}
+	if (firmware_clocks()) {
+		if (!display_layout_known()) {
+			return false;
+		}
+		disp_intf = (struct block){ "intf1", display->intf_page, 0x1000 };
+		need(&disp_intf);
+		if (disp_intf.base == 0) {
+			return false;
+		}
+		scan_video = rd(disp_intf.base + INTF_TIMING_ENGINE_EN) != 0;
+		if (rd(disp_intf.base + INTF_FRAME_LINE_COUNT_EN) != 3) {
+			wr(disp_intf.base + INTF_FRAME_LINE_COUNT_EN, 3);
+		}
+		scan_ready = true;
 		return true;
 	}
 	if (!darwin_board_has(DARWIN_HAS_DISPLAY_SCAN) || !display_layout_known()) {
@@ -350,7 +376,7 @@ darwin_display_scan(uint32_t *frame, uint32_t *line)
 	if (!scan_ready) {
 		return false;
 	}
-	if (dispcc.base == 0 || (rd(dispcc.base + DISPCC_MDSS_AHB_CBCR) & CC_CBCR_OFF)) {
+	if (!firmware_clocks() && (dispcc.base == 0 || (rd(dispcc.base + DISPCC_MDSS_AHB_CBCR) & CC_CBCR_OFF))) {
 		scan_ready = false;             /* somebody took the registers' clock: never read them again */
 		return false;
 	}

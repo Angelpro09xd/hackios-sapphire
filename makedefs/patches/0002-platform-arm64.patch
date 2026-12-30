@@ -556,7 +556,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  #include <san/kasan.h>
  #include <sys/cdefs.h>
  
-@@ -128,6 +130,11 @@ _Static_assert(ARM_PGBYTES == PMAP_ROOT_ALLOC_SIZE, "Unexpected L1 Size");
+@@ -128,6 +130,25 @@ _Static_assert(ARM_PGBYTES == PMAP_ROOT_ALLOC_SIZE, "Unexpected L1 Size");
  
  extern u_int32_t random(void); /* from <libkern/libkern.h> */
  
@@ -564,11 +564,25 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
 + * non-cacheable (see wimg_to_pte); set by a driver before it maps its DMA memory there */
 +extern pmap_paddr_t darwin_normal_nc_lo, darwin_normal_nc_hi;
 +pmap_paddr_t darwin_normal_nc_lo, darwin_normal_nc_hi;
++/* ... and more of them, each from [0] up to [1] (the modem's memory: iokit/Kernel/arm/TopazModem.cpp); 0, 0: none */
++extern pmap_paddr_t darwin_normal_nc_more[4][2];
++pmap_paddr_t darwin_normal_nc_more[4][2];
++
++static inline bool
++darwin_normal_nc(pmap_paddr_t pa)
++{
++	for (unsigned i = 0; i < 4; i++) {
++		if (pa >= darwin_normal_nc_more[i][0] && pa < darwin_normal_nc_more[i][1]) {
++			return true;
++		}
++	}
++	return pa >= darwin_normal_nc_lo && pa < darwin_normal_nc_hi;
++}
 +
  static bool alloc_asid(pmap_t pmap);
  static void free_asid(pmap_t pmap);
  static void flush_mmu_tlb_region_asid_async(vm_offset_t va, size_t length, pmap_t pmap, bool last_level_only, bool strong);
-@@ -671,9 +678,35 @@ pte_is_xs(const pt_attr_t *pt_attr, pt_entry_t pte)
+@@ -671,9 +692,35 @@ pte_is_xs(const pt_attr_t *pt_attr, pt_entry_t pte)
   *            in this value will automatically be incremented for each PTE
   *            write.
   */
@@ -604,7 +618,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  	/**
  	 * The PAGE_SHIFT (and in turn, the PAGE_RATIO) can be a variable on some
  	 * systems, which is why it's checked at runtime instead of compile time.
-@@ -706,6 +739,9 @@ write_pte_fast(pt_entry_t *ptep, pt_entry_t pte)
+@@ -706,6 +753,9 @@ write_pte_fast(pt_entry_t *ptep, pt_entry_t pte)
  		*ptep = pte;
  	}
  	__unreachable_ok_pop
@@ -614,7 +628,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  }
  
  /**
-@@ -1138,7 +1174,7 @@ PMAP_SUPPORT_PROTOTYPES(
+@@ -1138,7 +1188,7 @@ PMAP_SUPPORT_PROTOTYPES(
  	int options,
  	void *arg), PHYS_ATTRIBUTE_CLEAR_INDEX);
  
@@ -623,7 +637,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  PMAP_SUPPORT_PROTOTYPES(
  	vm_map_address_t,
  	phys_attribute_clear_range, (pmap_t pmap,
-@@ -1436,7 +1472,7 @@ const void * __ptrauth_ppl_handler const ppl_handler_table[PMAP_COUNT] = {
+@@ -1436,7 +1486,7 @@ const void * __ptrauth_ppl_handler const ppl_handler_table[PMAP_COUNT] = {
  	[PMAP_SIGN_USER_PTR] = pmap_sign_user_ptr_internal,
  	[PMAP_AUTH_USER_PTR] = pmap_auth_user_ptr_internal,
  #endif /* HAS_APPLE_PAC */
@@ -632,7 +646,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  	[PHYS_ATTRIBUTE_CLEAR_RANGE_INDEX] = phys_attribute_clear_range_internal,
  #endif /* __ARM_RANGE_TLBI__ */
  #if __has_feature(ptrauth_calls) && (defined(XNU_TARGET_OS_OSX) || (DEVELOPMENT || DEBUG))
-@@ -2273,8 +2309,14 @@ pmap_bootstrap(
+@@ -2273,8 +2323,14 @@ pmap_bootstrap(
  #endif /* HAS_APPLE_PAC */
  	kernel_pmap->tte = cpu_tte;
  	kernel_pmap->ttep = cpu_ttep;
@@ -647,7 +661,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  	os_atomic_init(&kernel_pmap->ref_count, 1);
  #if XNU_MONITOR
  	os_atomic_init(&kernel_pmap->nested_count, 0);
-@@ -3367,6 +3409,11 @@ pmap_destroy_internal(
+@@ -3367,6 +3423,11 @@ pmap_destroy_internal(
  		}
  	}
  #endif
@@ -659,7 +673,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  	pmap_unmap_commpage(pmap);
  
  	pmap_simple_lock(&pmaps_lock);
-@@ -3869,6 +3916,15 @@ pmap_tte_remove(
+@@ -3869,6 +3930,15 @@ pmap_tte_remove(
  
  	*ttep = (tt_entry_t) 0;
  	FLUSH_PTE_STRONG();
@@ -675,7 +689,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  	// If given a VA range, we're being asked to flush the TLB before the table in ttep is freed.
  	if (va_end > va_start) {
  		PMAP_UPDATE_TLBS(pmap, va_start, va_end, need_strong_sync, false);
-@@ -4952,8 +5008,8 @@ pmap_page_protect_options_with_flush_range(
+@@ -4952,8 +5022,8 @@ pmap_page_protect_options_with_flush_range(
  			}
  #endif
  			if (remove && (options & PMAP_OPTIONS_COMPRESSOR)) {
@@ -686,7 +700,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  			}
  			goto protect_skip_pve_pass1;
  		}
-@@ -5922,6 +5978,11 @@ pmap_enter_pte(pmap_t pmap, pt_entry_t *pte_p, pt_entry_t *old_pte, pt_entry_t n
+@@ -5922,6 +5992,11 @@ pmap_enter_pte(pmap_t pmap, pt_entry_t *pte_p, pt_entry_t *old_pte, pt_entry_t n
  		}
  	} else {
  		success = os_atomic_cmpxchgv(pte_p, *old_pte, new_pte, old_pte, acq_rel);
@@ -698,7 +712,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  	}
  	__unreachable_ok_pop
  
-@@ -6028,7 +6089,11 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+@@ -6028,7 +6103,11 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
  		pte |= ARM_PTE_NX | ARM_PTE_PNX;
  		break;
  	case VM_WIMG_WCOMB:
@@ -707,11 +721,11 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
 +		 * the loader's lowdma=) is RAM all the same, and must be Normal non-cacheable rather than
 +		 * Device: the driver bzero()s and memcpy()s it, and DC ZVA or an unaligned access to Device
 +		 * memory is an alignment fault (panic "Unaligned kernel data abort" in bzero). */
-+		if (is_dram_addr(pa) || (pa >= darwin_normal_nc_lo && pa < darwin_normal_nc_hi)) {
++		if (is_dram_addr(pa) || darwin_normal_nc(pa)) {
  			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
  		} else {
  #if HAS_FEAT_XS
-@@ -7034,6 +7099,117 @@ pmap_vtophys(
+@@ -7034,6 +7113,117 @@ pmap_vtophys(
  	return pa;
  }
  
@@ -829,7 +843,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  /*
   *	pmap_init_pte_page - Initialize a page table page.
   */
-@@ -7235,7 +7411,8 @@ void
+@@ -7235,7 +7425,8 @@ void
  pmap_sync_page_attributes_phys(
  	ppnum_t pp)
  {
@@ -839,7 +853,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  }
  
  #if CONFIG_COREDUMP
-@@ -7386,7 +7563,7 @@ phys_attribute_clear_internal(
+@@ -7386,7 +7577,7 @@ phys_attribute_clear_internal(
  	phys_attribute_clear_with_flush_range(pn, bits, options, arg, NULL);
  }
  
@@ -848,7 +862,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  MARK_AS_PMAP_TEXT static vm_map_address_t
  phys_attribute_clear_twig_internal(
  	pmap_t pmap,
-@@ -7712,6 +7889,10 @@ pmap_clear_refmod_options(
+@@ -7712,6 +7903,10 @@ pmap_clear_refmod_options(
   * If this function returns false, the operation is not supported and
   * nothing has been modified in the pmap.
   */
@@ -859,7 +873,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  bool
  pmap_clear_refmod_range_options(
  	pmap_t pmap __unused,
-@@ -7720,7 +7901,17 @@ pmap_clear_refmod_range_options(
+@@ -7720,7 +7915,17 @@ pmap_clear_refmod_range_options(
  	unsigned int mask __unused,
  	unsigned int options __unused)
  {
@@ -878,7 +892,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  	unsigned int    bits;
  	bits = pmap_clear_refmod_mask_to_modified_bits(mask);
  	phys_attribute_clear_range(pmap, start, end, bits, options);
-@@ -8351,6 +8542,10 @@ arm_force_fast_fault(
+@@ -8351,6 +8556,10 @@ arm_force_fast_fault(
   *		Clear pending force fault for all mappings for this page based on
   *		the observed fault type, update ref/modify bits.
   */
@@ -889,7 +903,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  MARK_AS_PMAP_TEXT static boolean_t
  arm_clear_fast_fault(
  	ppnum_t ppnum,
-@@ -8461,7 +8656,18 @@ arm_clear_fast_fault(
+@@ -8461,7 +8670,18 @@ arm_clear_fast_fault(
  
  		assert(spte != ARM_PTE_EMPTY);
  		if (spte != tmplate) {
@@ -909,7 +923,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  #ifdef ARM_PTE_FF_MARKER
  				assert(!(spte & ARM_PTE_FF_MARKER));
  				tmplate |= ARM_PTE_FF_MARKER;
-@@ -8813,6 +9019,14 @@ pmap_map_globals(
+@@ -8813,6 +9033,14 @@ pmap_map_globals(
  {
  	pt_entry_t      *ptep, pte;
  
@@ -924,7 +938,21 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  	ptep = pmap_pte(kernel_pmap, LOWGLOBAL_ALIAS);
  	assert(ptep != PT_ENTRY_NULL);
  	assert(*ptep == ARM_PTE_EMPTY);
-@@ -10530,6 +10744,12 @@ flush_mmu_tlb_region_asid_async(
+@@ -10522,6 +10750,13 @@ static_assert(ARM64_FULL_TLB_FLUSH_THRESHOLD < (1ULL << (sizeof(ppnum_t) * 8)),
+     "ARM64_FULL_TLB_FLUSH_THRESHOLD is too large so that the integer conversion"
+     "of npages to 32 bits below may truncate.");
+ 
++/*
++ * From how many pages on a range's flush is the whole address space's. Each page is an instruction told to all the
++ * cores, and this kernel's pages are 4 KB to the hardware: a process that ends, or gives back a megabyte, sent hundreds
++ * of them. kern.darwin.tlb_pages. (Cortex-A73: a process started and ended costs the kernel 4.1 ms with 256, 3.6 with 64.)
++ */
++unsigned int darwin_tlb_pages = 64;
++
+ static void
+ flush_mmu_tlb_region_asid_async(
+ 	vm_offset_t va,
+@@ -10530,6 +10765,12 @@ flush_mmu_tlb_region_asid_async(
  	bool last_level_only __unused,
  	bool strong __unused)
  {
@@ -937,7 +965,16 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  	unsigned long pmap_page_shift = pt_attr_leaf_shift(pmap_get_pt_attr(pmap));
  	const uint64_t pmap_page_size = 1ULL << pmap_page_shift;
  	size_t npages = length >> pmap_page_shift;
-@@ -10578,6 +10798,11 @@ flush_mmu_tlb_region_asid_async(
+@@ -10537,7 +10778,7 @@ flush_mmu_tlb_region_asid_async(
+ 
+ 	asid = pmap->hw_asid;
+ 
+-	if (npages > ARM64_FULL_TLB_FLUSH_THRESHOLD) {
++	if (npages > darwin_tlb_pages) {
+ 		boolean_t       flush_all = FALSE;
+ 
+ 		if ((asid == 0) || (pmap->type == PMAP_TYPE_NESTED)) {
+@@ -10578,6 +10819,11 @@ flush_mmu_tlb_region_asid_async(
  MARK_AS_PMAP_TEXT static void
  flush_mmu_tlb_full_asid_async(pmap_t pmap)
  {
@@ -949,7 +986,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  	flush_mmu_tlb_asid_async((uint64_t)(pmap->hw_asid) << TLBI_ASID_SHIFT, false);
  }
  
-@@ -12243,7 +12468,8 @@ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+@@ -12243,7 +12489,8 @@ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
  #if XNU_MONITOR
  	pmap_ppl_lockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
  #else
@@ -959,7 +996,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  #endif
  }
  
-@@ -12253,7 +12479,8 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+@@ -12253,7 +12500,8 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
  #if XNU_MONITOR
  	pmap_ppl_unlockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
  #else
@@ -1258,6 +1295,27 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  		platform_cache_idle_enter();
  #endif
  
+diff --git a/osfmk/arm64/cswitch.s b/osfmk/arm64/cswitch.s
+--- a/osfmk/arm64/cswitch.s
++++ b/osfmk/arm64/cswitch.s
+@@ -79,7 +79,7 @@
+ 	lsr     x$1, x$1, #0 + PSR64_DIT_SHIFT
+ 	strb	w$1, [$0, SS64_KERNEL_DIT]
+ #endif //__ARM_ARCH_8_4__
+-#if __ARM_ARCH_8_2__
++#if __ARM_ARCH_8_2__ && !defined(DARWIN_ARMV80) /* (no PSTATE.UAO on ARMv8.0) */
+ 	mrs		x$1, UAO
+ 	lsr     x$1, x$1, #0 + PSR64_UAO_SHIFT
+ 	strb	w$1, [$0, SS64_KERNEL_UAO]
+@@ -141,7 +141,7 @@
+ 	lsl     x$1, x$1, #0 + PSR64_TCO_SHIFT
+ 	msr		TCO, x$1
+ #endif //HAS_MTE
+-#if __ARM_ARCH_8_2__
++#if __ARM_ARCH_8_2__ && !defined(DARWIN_ARMV80) /* (no PSTATE.UAO on ARMv8.0) */
+ 	ldrb	w$1, [$0, SS64_KERNEL_UAO]
+ 	lsl     x$1, x$1, #0 + PSR64_UAO_SHIFT
+ 	msr		UAO, x$1
 diff --git a/osfmk/arm64/kpc.c b/osfmk/arm64/kpc.c
 --- a/osfmk/arm64/kpc.c
 +++ b/osfmk/arm64/kpc.c
@@ -2484,6 +2542,177 @@ diff --git a/osfmk/arm64/machine_routines_asm.s b/osfmk/arm64/machine_routines_a
  #endif /* HAS_PARAVIRTUALIZED_PAC */
  
  #endif /* defined(HAS_APPLE_PAC) */
+@@ -871,6 +908,143 @@ LEXT(_copyout_atomic64)
+ 	POP_FRAME
+ 	ARM64_STACK_EPILOG EXT(_copyout_atomic64)
+ 
++
++/*
++ * int _a64lse_cas8(user_addr_t addr, uint64_t *expected, uint64_t new): if the value there is *expected, new is stored;
++ * *expected is the value that was there. 0, or EFAULT.
++ */
++	.text
++	.align 2
++	.globl EXT(_a64lse_cas8)
++LEXT(_a64lse_cas8)
++	COPYIO_STACK_PROLOG
++	PUSH_FRAME
++	ldr		x9, [x1]
++	COPYIO_RECOVER_RANGE 3f
++1:
++	ldaxrb	w8, [x0]
++	cmp		w8, w9
++	b.ne	2f
++	stlxrb	w10, w2, [x0]
++	cbnz	w10, 1b
++	b		3f
++2:
++	clrex
++3:
++	str		x8, [x1]
++	mov		x0, #0
++	POP_FRAME
++	ARM64_STACK_EPILOG EXT(_a64lse_cas8)
++
++/*
++ * int _a64lse_cas16(user_addr_t addr, uint64_t *expected, uint64_t new): if the value there is *expected, new is stored;
++ * *expected is the value that was there. 0, or EFAULT.
++ */
++	.text
++	.align 2
++	.globl EXT(_a64lse_cas16)
++LEXT(_a64lse_cas16)
++	COPYIO_STACK_PROLOG
++	PUSH_FRAME
++	ldr		x9, [x1]
++	COPYIO_RECOVER_RANGE 3f
++1:
++	ldaxrh	w8, [x0]
++	cmp		w8, w9
++	b.ne	2f
++	stlxrh	w10, w2, [x0]
++	cbnz	w10, 1b
++	b		3f
++2:
++	clrex
++3:
++	str		x8, [x1]
++	mov		x0, #0
++	POP_FRAME
++	ARM64_STACK_EPILOG EXT(_a64lse_cas16)
++
++/*
++ * int _a64lse_cas32(user_addr_t addr, uint64_t *expected, uint64_t new): if the value there is *expected, new is stored;
++ * *expected is the value that was there. 0, or EFAULT.
++ */
++	.text
++	.align 2
++	.globl EXT(_a64lse_cas32)
++LEXT(_a64lse_cas32)
++	COPYIO_STACK_PROLOG
++	PUSH_FRAME
++	ldr		x9, [x1]
++	COPYIO_RECOVER_RANGE 3f
++1:
++	ldaxr	w8, [x0]
++	cmp		w8, w9
++	b.ne	2f
++	stlxr	w10, w2, [x0]
++	cbnz	w10, 1b
++	b		3f
++2:
++	clrex
++3:
++	str		x8, [x1]
++	mov		x0, #0
++	POP_FRAME
++	ARM64_STACK_EPILOG EXT(_a64lse_cas32)
++
++/*
++ * int _a64lse_cas64(user_addr_t addr, uint64_t *expected, uint64_t new): if the value there is *expected, new is stored;
++ * *expected is the value that was there. 0, or EFAULT.
++ */
++	.text
++	.align 2
++	.globl EXT(_a64lse_cas64)
++LEXT(_a64lse_cas64)
++	COPYIO_STACK_PROLOG
++	PUSH_FRAME
++	ldr		x9, [x1]
++	COPYIO_RECOVER_RANGE 3f
++1:
++	ldaxr	x8, [x0]
++	cmp		x8, x9
++	b.ne	2f
++	stlxr	w10, x2, [x0]
++	cbnz	w10, 1b
++	b		3f
++2:
++	clrex
++3:
++	str		x8, [x1]
++	mov		x0, #0
++	POP_FRAME
++	ARM64_STACK_EPILOG EXT(_a64lse_cas64)
++
++/*
++ * int _a64lse_casp64(user_addr_t addr, uint64_t expected[2], const uint64_t new[2]): the same of a pair of doublewords.
++ */
++	.text
++	.align 2
++	.globl EXT(_a64lse_casp64)
++LEXT(_a64lse_casp64)
++	COPYIO_STACK_PROLOG
++	PUSH_FRAME
++	ldp		x11, x12, [x1]
++	ldp		x13, x14, [x2]
++	COPYIO_RECOVER_RANGE 3f
++1:
++	ldaxp	x8, x9, [x0]
++	cmp		x8, x11
++	ccmp	x9, x12, #0, eq
++	b.ne	2f
++	stlxp	w10, x13, x14, [x0]
++	cbnz	w10, 1b
++	b		3f
++2:
++	clrex
++3:
++	stp		x8, x9, [x1]
++	mov		x0, #0
++	POP_FRAME
++	ARM64_STACK_EPILOG EXT(_a64lse_casp64)
++
+ /*
+  * int _bcopyout(const char *src, user_addr_t dst, vm_size_t len)
+  */
+@@ -1461,7 +1635,7 @@ LEXT(hw_lck_ticket_reserve_orig_allow_invalid)
+ 	mov		x8, x0
+ 	mov		w9, #HW_LCK_TICKET_LOCK_INC_WORD
+ 1:
+-#if defined(__ARM_ARCH_8_2__) && !KASAN_TBI
++#if defined(__ARM_ARCH_8_2__) && !KASAN_TBI && !defined(DARWIN_ARMV80) /* (CASA is ARMv8.1 LSE) */
+ 	ldr 		w0, [x8]
+ #else
+ 	ldaxr		w0, [x8]
+@@ -1470,7 +1644,7 @@ LEXT(hw_lck_ticket_reserve_orig_allow_invalid)
+ 	tbz		w0, #HW_LCK_TICKET_LOCK_VALID_BIT, 9f /* lock valid ? */
+ 
+ 	add		w11, w0, w9
+-#if defined(__ARM_ARCH_8_2__) && !KASAN_TBI
++#if defined(__ARM_ARCH_8_2__) && !KASAN_TBI && !defined(DARWIN_ARMV80) /* (CASA is ARMv8.1 LSE) */
+ 	mov		w12, w0
+ 	casa		w0, w11, [x8]
+ 	cmp		w12, w0
+@@ -1502,7 +1676,7 @@ LEXT(hw_lck_ticket_reserve_orig_allow_invalid)
+ 	ARM64_STACK_EPILOG EXT(hw_lck_ticket_reserve_orig_allow_invalid)
+ 
+ 9: /* invalid */
+-#if !defined(__ARM_ARCH_8_2__)
++#if !defined(__ARM_ARCH_8_2__) || defined(DARWIN_ARMV80)
+ 	clrex
+ #endif
+ 	mov		w0, #0
 diff --git a/osfmk/arm64/pac_asm.h b/osfmk/arm64/pac_asm.h
 --- a/osfmk/arm64/pac_asm.h
 +++ b/osfmk/arm64/pac_asm.h
@@ -2690,7 +2919,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  
  #if KASAN_TBI
  #include <san/kasan.h>
-@@ -804,6 +806,23 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+@@ -804,6 +806,31 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
  #endif
  	bool is_user = PSR64_IS_USER(get_saved_state_cpsr(state));
  
@@ -2704,6 +2933,14 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 +			__asm__ volatile ("mrs %0, APIAKeyLo_EL1" : "=r" (ia));
 +			__asm__ volatile ("mrs %0, APGAKeyLo_EL1" : "=r" (ga));
 +#endif
++			{
++				extern void gic_v3_irq_diag(void);
++				static int said;
++
++				if (++said == 4) {
++					gic_v3_irq_diag();
++				}
++			}
 +			snprintf(line, sizeof(line), "darwin: user exception esr=0x%llx far=0x%lx pc=0x%llx lr=0x%llx sp=0x%llx ia key %s\n",
 +			    esr, far, get_saved_state_pc(state), get_saved_state_lr(state), get_saved_state_sp(state), ia ? "set" : "zero");
 +			loader_log_line(line);
@@ -2714,7 +2951,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  #if CONFIG_SPTM
  	// Lockdown should only be initiated for kernel exceptions
  	assert(!(is_user && did_initiate_panic_lockdown));
-@@ -1010,6 +1029,10 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+@@ -1010,6 +1037,10 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
  			break;
  		}
  #endif /* CONFIG_XNUPOST */
@@ -2725,7 +2962,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  		handle_uncategorized(&context->ss);
  		break;
  
-@@ -2497,7 +2520,10 @@ handle_kernel_tag_check_fault(arm_saved_state_t *state, uint64_t esr, vm_offset_
+@@ -2497,7 +2528,10 @@ handle_kernel_tag_check_fault(arm_saved_state_t *state, uint64_t esr, vm_offset_
  }
  #endif /* HAS_MTE */
  
@@ -2737,7 +2974,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  handle_kernel_guard_object_fault(vm_offset_t fault_addr, thread_t thread)
  {
  	exception_info_t info = {
-@@ -2989,7 +3015,10 @@ handle_simd_trap(arm_saved_state_t *state, uint64_t esr)
+@@ -2989,7 +3023,10 @@ handle_simd_trap(arm_saved_state_t *state, uint64_t esr)
  	uint32_t                   instr     = 0;
  
  	if (PSR64_IS_KERNEL(get_saved_state_cpsr(state))) {
@@ -2749,7 +2986,67 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  	}
  
  	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
-@@ -3242,6 +3271,15 @@ sleh_invalid_stack(arm_context_t *context, uint64_t esr __unused, vm_offset_t fa
+@@ -3205,9 +3242,59 @@ syscall_trace(
+ 	/* kprintf("syscall: %d\n", saved_state64(regs)->x[16]);  */
+ }
+ 
++/*
++ * sapphire: where the kernel was at each interrupt, for sysctl kern.kprof (bsd/dev/board/adreno_a610.c): the process, the
++ * PC and the callers' return addresses, without the slide; of a program's own code its PC and LR. Only while darwin_kprof_on.
++ */
++struct darwin_kprof_look { int32_t pid; uint32_t cpu; uint64_t at[11]; };      /* (cpu: and from bit 4 on the ms since boot) */
++struct darwin_kprof_look darwin_kprof[16384];
++uint32_t darwin_kprof_every = 1;        /* one look in so many (boot-arg kprof_boot=N: from the boot on, until it is full) */
++static uint32_t _Atomic kprof_passed;
++uint32_t _Atomic darwin_kprof_next;
++int darwin_kprof_on;
++
++static void
++kprof_look(arm_saved_state_t *state)
++{
++	thread_t self = current_thread();
++
++	if (self == NULL || (self->state & TH_IDLE)) {
++		return;
++	}
++	if (darwin_kprof_every > 1 && os_atomic_inc_orig(&kprof_passed, relaxed) % darwin_kprof_every != 0) {
++		return;
++	}
++	const uint32_t n = os_atomic_inc_orig(&darwin_kprof_next, relaxed);
++	if (n >= 16384) {
++		return;
++	}
++	struct darwin_kprof_look *l = &darwin_kprof[n];
++	bzero(l, sizeof(*l));
++	l->pid = task_pid(get_threadtask(self));
++	uint64_t since;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &since);
++	l->cpu = (uint32_t)cpu_number() | (uint32_t)(since / NSEC_PER_MSEC) << 4;
++	if (PSR64_IS_USER(get_saved_state_cpsr(state))) {
++		l->at[0] = get_saved_state_pc(state);
++		l->at[1] = get_saved_state_lr(state);
++		return;
++	}
++	l->at[0] = get_saved_state_pc(state) - vm_kernel_slide;
++	l->at[1] = (get_saved_state_lr(state) | 0xffffff8000000000ull) - vm_kernel_slide;
++	uint64_t fp = get_saved_state_fp(state);
++	const uint64_t low = self->kernel_stack, high = low + kernel_stack_size;
++	for (unsigned i = 2; i < 11 && fp >= low && fp + 16 <= high && (fp & 7) == 0; i++) {
++		l->at[i] = (((uint64_t *)fp)[1] | 0xffffff8000000000ull) - vm_kernel_slide;
++		fp = ((uint64_t *)fp)[0];
++	}
++}
++
+ static void
+ sleh_interrupt_handler_prologue(arm_saved_state_t *state, unsigned int type)
+ {
++	if (__improbable(darwin_kprof_on)) {
++		kprof_look(state);
++	}
+ 	const bool is_user = PSR64_IS_USER(get_saved_state_cpsr(state));
+ 
+ 	if (is_user == true) {
+@@ -3242,6 +3329,15 @@ sleh_invalid_stack(arm_context_t *context, uint64_t esr __unused, vm_offset_t fa
  	thread_t thread = current_thread();
  	vm_offset_t kernel_stack_bottom, sp;
  
@@ -3166,6 +3463,21 @@ diff --git a/osfmk/arm64/static_if.c b/osfmk/arm64/static_if.c
  	asm volatile (""
               "ic      ialluis"       "\n\t"
               "dsb     sy"            "\n\t"
+diff --git a/osfmk/arm64/status.c b/osfmk/arm64/status.c
+--- a/osfmk/arm64/status.c
++++ b/osfmk/arm64/status.c
+@@ -2745,3 +2745,11 @@ thread_set_wq_state64(thread_t       thread,
+ 
+ 	return KERN_SUCCESS;
+ }
++
++/* the link register this program had when it last entered the kernel (bsd/kern/kern_exit.c, where a program died) */
++uint64_t caida_lr(void);
++uint64_t
++caida_lr(void)
++{
++	return get_saved_state_lr(current_thread()->machine.upcb);
++}
 diff --git a/osfmk/arm64/tlb.h b/osfmk/arm64/tlb.h
 --- a/osfmk/arm64/tlb.h
 +++ b/osfmk/arm64/tlb.h

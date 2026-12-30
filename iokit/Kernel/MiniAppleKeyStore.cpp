@@ -3,8 +3,7 @@
  * which on real hardware talks to the Secure Enclave), as seen by MobileKeyBag.framework
  * and libaks.
  *
- * It describes one fixed situation: a device that has no passcode -- never locked, unlocked
- * since boot. No keys exist here. The keychain (securityd) gives every item a key of its own and
+ * The passcode and the lock are PasscodeState.cpp's. No keys exist here. The keychain (securityd) gives every item a key of its own and
  * has it wrapped by the key of the item's protection class (kAKSWrapKey) before it stores it, and
  * unwrapped (kAKSUnwrapKey) to read the item: that is answered, so that the keychain works -- but
  * with nothing secret to wrap with, the "wrapping" is a reversible transformation and protects
@@ -29,9 +28,17 @@
 #include <sys/proc.h>
 
 #include "MiniDrivers.h"
+#include "PasscodeState.h"
 
 enum {
 	kAKSOpenCheck           = 0x00,
+	kAKSSaveBag             = 0x03,         /* in: handle; out: the bag, for keybagd to keep */
+	kAKSUnloadBag           = 0x04,
+	kAKSSetSystem           = 0x05,
+	kAKSLockBag             = 0x0d,
+	kAKSChangeSecret        = 0x0f,         /* PasscodeState.cpp, passcodeChange; out: a new bag's handle */
+	kAKSVerifyPassword      = 0x2a,
+	kAKSChangeSecretEnd     = 0x69,
 	kAKSGetLockState        = 0x07,         /* in: handle; out: state flags */
 	kAKSLockDevice          = 0x08,
 	kAKSUnlockDevice        = 0x09,
@@ -61,45 +68,54 @@ enum {
  */
 #define kAKSClassPasscodeOnly   12
 
-/* state flags: bit 1 no passcode, bit 2 unlocked since boot */
-#define kAKSStateFlags          0x6
-/* lock state: 0 unlocked, 1 locked, 2 locking, 3 disabled (no passcode) */
-#define kAKSLockStateDisabled   3
+#define kAKSNewBag              1       /* the handle a changed passcode comes with: keybagd wants another than the system's, 0 */
+
+static bool
+proc_suser_self(void)
+{
+	return proc_suser(current_proc()) == 0;
+}
 
 static uint64_t gAKSLogged[4];          /* selectors already reported */
 static bool     gAKSNotifyState;
 
-/* Append SEQUENCE { UTF8String key, INTEGER value } for a value below 128; returns the new length. */
+/* Append SEQUENCE { UTF8String key, INTEGER value } for a value below 32768; returns the new length. */
 static size_t
-derPut(uint8_t * buf, size_t length, const char * key, uint8_t value)
+derPut(uint8_t * buf, size_t length, const char * key, uint32_t value)
 {
 	size_t keyLength = strlen(key);
+	const uint8_t size = value < 128 ? 1 : 2;
 
 	buf[length++] = 0x30;
-	buf[length++] = (uint8_t) (keyLength + 5);
+	buf[length++] = (uint8_t) (keyLength + 4 + size);
 	buf[length++] = 0x0c;
 	buf[length++] = (uint8_t) keyLength;
 	memcpy(buf + length, key, keyLength);
 	length += keyLength;
 	buf[length++] = 0x02;
-	buf[length++] = 0x01;
-	buf[length++] = value;
+	buf[length++] = size;
+	if (size == 2) {
+		buf[length++] = (uint8_t) (value >> 8);
+	}
+	buf[length++] = (uint8_t) value;
 	return length;
 }
 
-/* The answer to "device state": every field zero, except the two that say "no passcode, unlocked". */
+/* The answer to "device state" */
 static size_t
 deviceState(uint8_t * buf)
 {
 	size_t length = 2;
+	PasscodeView view;
 
-	length = derPut(buf, length, "sb", 0);          /* backoff */
+	passcodeView(&view);
+	length = derPut(buf, length, "sb", (uint32_t) MIN(view.backoff, 32767u));       /* backoff */
 	length = derPut(buf, length, "sr", 0);
-	length = derPut(buf, length, "ss", kAKSStateFlags);
+	length = derPut(buf, length, "ss", view.bits);
 	length = derPut(buf, length, "sas", 0);         /* assertion set */
-	length = derPut(buf, length, "sfa", 0);         /* failed attempts */
+	length = derPut(buf, length, "sfa", view.failed);         /* failed attempts */
 	length = derPut(buf, length, "sgs", 0);         /* generation state */
-	length = derPut(buf, length, "sls", kAKSLockStateDisabled);
+	length = derPut(buf, length, "sls", view.lockState);
 	length = derPut(buf, length, "sgpe", 0);        /* grace period enabled */
 	length = derPut(buf, length, "srcd", 0);        /* recovery countdown */
 	buf[0] = 0x31;
@@ -138,6 +154,7 @@ AppleKeyStore::start(IOService * provider)
 	if (!IOService::start(provider)) {
 		return false;
 	}
+	passcodeStart(this);
 	setProperty(kIOUserClientClassKey, "AppleKeyStoreUserClient");
 	setName("AppleKeyStore");
 	registerService();
@@ -228,6 +245,18 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 {
 	IOReturn result = method(selector, args);
 
+	if (result != kIOReturnSuccess && (selector == kAKSChangeSecret || selector == kAKSVerifyPassword || selector == kAKSUnlockDevice)) {
+		char name[32] = "?", line[160] = "";
+		size_t at = 0;
+
+		proc_selfname(name, sizeof(name));
+		for (uint32_t i = 0; i < args->scalarInputCount && at < sizeof(line) - 20; i++) {
+			at += snprintf(line + at, sizeof(line) - at, " %llx", args->scalarInput[i]);
+		}
+		IOLog("MiniAppleKeyStore: %s[%d] selector %#x refused (%#x): scalars%s; structure %u in, %u out\n", name, proc_selfpid(), selector,
+		    result, line, args->structureInputSize, args->structureOutputSize);
+	}
+
 	(void) dispatch;
 	(void) target;
 	(void) reference;
@@ -245,12 +274,72 @@ AppleKeyStoreUserClient::method(uint32_t selector, IOExternalMethodArguments * a
 	uint64_t * out = args->scalarOutput;
 
 	switch (selector) {
-	case kAKSOpenCheck:
 	case kAKSLockDevice:
 	case kAKSLockDeviceNow:
+		passcodeLock();
+		return kIOReturnSuccess;
+
 	case kAKSUnlockDevice:
-	case kAKSUnlockBag:
+		return passcodeUnlock(args);
+
+	case kAKSVerifyPassword: {
+		uint8_t item[8 + 256 + 64];
+		size_t length = args->structureInputSize;
+		IOReturn ret = kIOReturnBadArgument;
+
+		if (args->structureInputSize == 0 && args->scalarInputCount >= 4 && args->scalarInput[3] != 0 && args->scalarInput[3] <= sizeof(item)) {
+			/* (or its address and length, among the numbers) */
+			length = (size_t) args->scalarInput[3];
+			if (copyin((user_addr_t) args->scalarInput[2], item, length) == 0) {
+				ret = passcodeVerify(item, length);
+				if (ret == kIOReturnBadArgument) {
+					IOLog("MiniAppleKeyStore: verify: %lu bytes not understood, beginning %02x %02x %02x %02x\n", length,
+					    item[0], item[1], item[2], item[3]);
+				}
+			}
+			memset_s(item, sizeof(item), 0, sizeof(item));
+		} else if (args->structureInput != NULL && length <= sizeof(item)) {
+			memcpy(item, args->structureInput, length);
+			ret = passcodeVerify(item, length);
+			memset_s(item, sizeof(item), 0, sizeof(item));
+		}
+		return ret;
+	}
+
+	case kAKSChangeSecret: {
+		IOReturn ret;
+		char procname[32] = "?";
+
+		proc_selfname(procname, sizeof(procname));
+		if (strcmp(procname, "keybagd") != 0 || !proc_suser_self()) {
+			return kIOReturnNotPrivileged;
+		}
+		ret = passcodeChange(args);
+		if (ret == kIOReturnSuccess && args->scalarOutputCount >= 1) {
+			out[0] = kAKSNewBag;
+			args->scalarOutputCount = 1;
+		}
+		return ret;
+	}
+
+	case kAKSSaveBag: {
+		/* (keybagd keeps this one, and nothing reads it: the state is kept by userland/init/codigo.c) */
+		static const uint8_t bag[16] = "Darwin: no keys";
+
+		return answer(args, bag, sizeof(bag));
+	}
+
+	/* A lock assertion keeps an unlocked phone unlocked and is not to be had once it is locked: by asking for one
+	 * SpringBoard finds out whether the passcode is due. */
 	case kAKSAssertHold:
+		return passcodeLocked() ? kIOReturnNotPermitted : kIOReturnSuccess;
+
+	case kAKSOpenCheck:
+	case kAKSUnlockBag:
+	case kAKSLockBag:
+	case kAKSUnloadBag:
+	case kAKSSetSystem:
+	case kAKSChangeSecretEnd:
 	case kAKSAssertDrop:
 	case kAKSAssertPromote:
 	case kAKSAssertConsume:
@@ -261,7 +350,12 @@ AppleKeyStoreUserClient::method(uint32_t selector, IOExternalMethodArguments * a
 		if (args->scalarOutputCount < 1) {
 			return kIOReturnBadArgument;
 		}
-		out[0] = kAKSStateFlags;
+		{
+			PasscodeView view;
+
+			passcodeView(&view);
+			out[0] = view.bits;
+		}
 		args->scalarOutputCount = 1;
 		return kIOReturnSuccess;
 
@@ -297,7 +391,12 @@ AppleKeyStoreUserClient::method(uint32_t selector, IOExternalMethodArguments * a
 		}
 		/* (the class as the wrapped key keeps it: its low byte) */
 		if ((uint8_t)args->scalarInput[1] == kAKSClassPasscodeOnly) {
-			return kIOReturnNotPermitted;
+			PasscodeView view;
+
+			passcodeView(&view);
+			if (view.lockState != 0) {
+				return kIOReturnNotPermitted;
+			}
 		}
 		memcpy(wrapped, kWrapMark, sizeof(kWrapMark));
 		wrapped[4] = (uint8_t)args->scalarInput[1];

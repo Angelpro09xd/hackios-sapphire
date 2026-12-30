@@ -14,6 +14,7 @@
 
 __BEGIN_DECLS
 /* Every driver started, in order: bsd_init() calls it, when /dev is there. */
+void darwin_vibra_init(void);    /* board/vibra.c */
 void darwin_drivers_init(void);
 /* Prepare root/cryptex/var mounts, vnode cache, clock, and exec_inject before PID 1 /sbin/launchd. */
 void darwin_early_boot(void);
@@ -41,7 +42,11 @@ void darwin_touch_spi_init(void);      /* touchscreen=1: a Synaptics or a Novate
 void darwin_prof_start(void);          /* darwin_prof=NAME: a sampling profiler (osfmk/arm64/prof.c) */
 void darwin_buttons_init(void);        /* buttons=1: the power and volume keys */
 void darwin_rtc_init(void);            /* the PMIC's clock, read once (rtc=0: not read) */
+void darwin_usb_ecm_init(void);         /* usbnet=2: ue0, 192.168.7.2, Ethernet over the USB port */
 void darwin_battery_init(void);        /* battery=1: the charger's state, which the loader shares */
+void darwin_bt_wcn3950_init(void);      /* boot-arg bt=N (sm6225): bsd/dev/board/bt_wcn3950.c */
+void darwin_failsafe_init(void);        /* boot-arg failsafe=1: bsd/dev/board/input.c */
+void darwin_wcn3990_init(void);        /* boot-args modem=1 wifi=1 (sm6225): bsd/dev/board/wcn3990.c */
 void darwin_ufs_init(void);            /* ufs=2 to xnuloader: the phone's storage, read only, through the loader */
 void darwin_net_init(void);            /* en0, if there is something to carry its frames: sys/board/net.h */
 void darwin_display_scan_init(void);   /* display_probe=1, display_clocks=1: what the firmware left the display doing, in the log */

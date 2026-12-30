@@ -503,6 +503,9 @@ adreno_cx_ready(void)
 {
 	uint32_t gmu_clock, ahb_hz;
 
+	if (adreno_a610) {
+		return adreno_a610_ready();
+	}
 	if (!adreno_gpucc_answers()) {
 		return false;
 	}

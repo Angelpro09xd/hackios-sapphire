@@ -102,7 +102,7 @@ adreno_step_smmu_context(void)
  */
 #define SMMU_S2CR_FAULT         (2u << 16)
 #define SMMU_SMR_VALID          (1u << 31)
-#define SMMU_STREAM_MASK        0x400           /* dt: the second cell of every "iommus" of this SMMU */
+#define SMMU_STREAM_MASK        (adreno_a610 ? 1u : 0x400u)           /* dt: the second cell of every "iommus" of this SMMU */
 #define SMMU_SCTLR_ON           (1u << 0 | 1u << 1 | 1u << 2 | 1u << 5 | 1u << 12) /* on; faults recorded, no interrupt */
 
 /* Push what this processor has written to a stretch of memory out of its cache, and forget it: the GPU block reads memory. */
@@ -319,7 +319,8 @@ adreno_space_on(struct gpu_space *space, uint32_t match, uint32_t stream)
 	put(&adreno_smmu, "cba2r", smmu_page + SMMU_CBA2R(space->context), SMMU_CBA2R_64_BIT);
 	put(&adreno_smmu, "cbar", smmu_page + SMMU_CBAR(space->context), SMMU_CBAR_STAGE_1);
 	put(&adreno_smmu, "cb tcr2", context + SMMU_CB_TCR2, SMMU_TCR2);
-	put(&adreno_smmu, "cb tcr", context + SMMU_CB_TCR, SMMU_TCR_39_BITS);
+	put(&adreno_smmu, "cb tcr", context + SMMU_CB_TCR,
+	    adreno_a610 ? SMMU_TCR_39_BITS & ~(1u << 8 | 1u << 10) : SMMU_TCR_39_BITS);     /* (there: walks past the caches) */
 	put(&adreno_smmu, "cb ttbr0, low", context + SMMU_CB_TTBR0, (uint32_t)root);
 	put(&adreno_smmu, "cb ttbr0, high", context + SMMU_CB_TTBR0 + 4, (uint32_t)(root >> 32));
 	put(&adreno_smmu, "cb ttbr1, low", context + SMMU_CB_TTBR1, 0);

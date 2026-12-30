@@ -29,7 +29,10 @@
  * ARMv8.2: they set PSTATE.PAN on every exception entry, so the kernel must
  * know to lift it around user memory accesses.
  */
+/* (sapphire: not on ARMv8.0 cores -- a Cortex-A73 or A53 has no PSTATE.PAN, and "msr PAN" is undefined there) */
+#ifndef DARWIN_ARMV80
 #define __ARM_PAN_AVAILABLE__     1
+#endif
 
 #define __ARM_ARCH__              8
 #define __ARM_VMSA__              8
