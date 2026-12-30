@@ -5,6 +5,26 @@
  * Random bytes: the firmware's generator where it has one, mixed in any case with the counter, read
  * anew for every eight bytes (its low bits differ from run to run by when the firmware got here).
  */
+/* A core's number in MPIDR, and back: core << core_shift, or with cluster_cores the cluster in the second
+ * affinity field and the core's place in its cluster in the first (the SM6225: 0..3, 0x100..0x103). */
+static uint64_t
+core_mpidr(const struct platform *p, int core)
+{
+	if (p->cluster_cores) {
+		return ((uint64_t)(core / p->cluster_cores) << 8) | (uint64_t)(core % p->cluster_cores);
+	}
+	return (uint64_t)core << p->core_shift;
+}
+
+static int
+mpidr_core(const struct platform *p, uint64_t mpidr)
+{
+	if (p->cluster_cores) {
+		return (int)((mpidr >> 8) & 0xff) * p->cluster_cores + (int)(mpidr & 0xff);
+	}
+	return (int)(mpidr >> p->core_shift);
+}
+
 static void
 entropy(uint8_t *out, unsigned length)
 {
@@ -202,8 +222,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	int more_cores = 0, battery_requested = 0, ufs_requested = 0;
 	/* "torch=N" (not 0) there too: the phone's flashlight is the kernel's (bsd/dev/board/video/torch.c) */
 	int torch_requested = 0;
-	/* "cam=5" there too: the phone's wide camera is Darwin's (bsd/dev/board/media/camera.c) */
-	int camera_requested = 0;
+	/* "modem=1": the phone's modem is the kernel's (iokit/Kernel/arm/TopazModem.cpp) */
+	int modem_requested = 0;
+	/* "cam=5" there too: the phone's wide camera is Darwin's (bsd/dev/board/media/camera.c);
+	 * "cam=1": sapphire's own driver of them (bsd/dev/board/sapphire_camera.c) */
+	int camera_requested = 0, camera_front = 0;
+	int fingerprint_requested = 0;
 	/* (the loader stays for run after run: what the last run's arguments said must not hold for this one) */
 	gamut_p3 = 0;
 	/* a run that does not ask for writes does not get them, whatever an earlier run of this
@@ -214,13 +238,16 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	hc_requested = 0;
 	for (const char *c = pi.cmdline; *c; c++) {
 		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
-			kernel_mpidr = (uint64_t)(c[8] - '0') << PLAT->core_shift;
+			kernel_mpidr = core_mpidr(PLAT, c[8] - '0');
 		}
 		more_cores |= (starts_with(c, "cpus=") || starts_with(c, "cpumask=")) && (c == pi.cmdline || c[-1] == ' ');
 		battery_requested |= starts_with(c, "battery=1") && (c == pi.cmdline || c[-1] == ' ') &&
 		    (c[9] == 0 || c[9] == ' ');
+		fingerprint_requested |= starts_with(c, "qsee=1") && (c == pi.cmdline || c[-1] == ' ') && (c[6] == 0 || c[6] == ' ');
+		modem_requested |= starts_with(c, "modem=1") && (c == pi.cmdline || c[-1] == ' ');
 		torch_requested |= starts_with(c, "torch=") && (c == pi.cmdline || c[-1] == ' ') && c[6] >= '1' && c[6] <= '9';
-		camera_requested |= starts_with(c, "cam=5") && (c == pi.cmdline || c[-1] == ' ') && (c[5] == 0 || c[5] == ' ');
+		camera_requested |= (starts_with(c, "cam=5") || starts_with(c, "cam=1")) && (c == pi.cmdline || c[-1] == ' ') && (c[5] == 0 || c[5] == ' ');
+		camera_front |= starts_with(c, "cam=1") && (c == pi.cmdline || c[-1] == ' ') && (c[5] == 0 || c[5] == ' ');
 		gamut_p3 |= starts_with(c, "gamut=p3") && (c == pi.cmdline || c[-1] == ' ');
 		if (starts_with(c, "ufs=") && (c == pi.cmdline || c[-1] == ' ') && c[4] >= '1' && c[4] <= '2' &&
 		    (c[5] == 0 || c[5] == ' ')) {
@@ -634,6 +661,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * compressed the memory is gone twice as fast (2 = VM_PAGER_COMPRESSOR_NO_SWAP, as on a phone).
 	 */
 	dt_begin(&w, "defaults");
+	/* (keybagd: its files kept as they are, not under a key of an erasable store that is not here) */
+	dt_prop_u32(&w, "no-effaceable-storage", 1);
 	dt_prop_u32(&w, "kern.vm_compressor", 2);
 	if (plat->uart != 0) {
 		dt_prop_u32(&w, "serial-device", UART_PHANDLE);    /* the console: the UART below (pe_serial.c) */
@@ -677,6 +706,52 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop_u32(&w, "opposed-power-vol-buttons", 1);
 	dt_end(&w);
 
+	/*
+	 * The baseband, as in the iPhone's own device tree (without its interrupts): MobileGestalt's HasBaseband reads the
+	 * node and its function-* properties, and with it Darwin has a telephone (the signal in the status bar, the settings).
+	 * No driver matches it; the modem is reached through /dev/darwin-qmi* (bsd/dev/board/qmi_dev.c).
+	 */
+	if (modem_requested) {
+		dt_begin(&w, "baseband");
+		static const unsigned char bb0[] = { 0x03, 0x00, 0x00, 0x00 };
+		dt_prop(&w, "class", bb0, sizeof(bb0));
+		static const unsigned char bb1[] = { 0x65, 0x00, 0x00, 0x00, 0x34, 0x57, 0x4b, 0x70, 0x39, 0x30, 0x50, 0x67, 0x00, 0x00, 0x00, 0x07 };
+		dt_prop(&w, "function-pmu_exton_config", bb1, sizeof(bb1));
+		static const unsigned char bb2[] = { 0x00, 0x00, 0x00, 0x00 };
+		dt_prop(&w, "backpowering-pin-count", bb2, sizeof(bb2));
+		static const unsigned char bb3[] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+		dt_prop(&w, "device-imei", bb3, sizeof(bb3));
+		static const unsigned char bb4[] = { 0x65, 0x00, 0x00, 0x00, 0x34, 0x57, 0x4b, 0x70, 0x37, 0x30, 0x50, 0x67, 0x00, 0x00, 0x80, 0x00 };
+		dt_prop(&w, "function-bb_on", bb4, sizeof(bb4));
+		static const unsigned char bb5[] = { 0x01, 0x00, 0x00, 0x00 };
+		dt_prop(&w, "backpowering-alias-count", bb5, sizeof(bb5));
+		static const unsigned char bb6[] = { 0x29, 0x00, 0x00, 0x00, 0x4f, 0x49, 0x50, 0x47, 0x2c, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00 };
+		dt_prop(&w, "function-coredump", bb6, sizeof(bb6));
+		static const unsigned char bb7[] = { 0x73, 0x79, 0x73, 0x63, 0x66, 0x67, 0x2f, 0x52, 0x53, 0x4b, 0x55, 0x2f, 0x30, 0x78, 0x34, 0x30, 0x2c, 0x7a, 0x65, 0x72, 0x6f, 0x65, 0x73, 0x2f, 0x30, 0x78, 0x34, 0x30, 0x00 };
+		dt_prop(&w, "region-sku", bb7, sizeof(bb7));
+		static const unsigned char bb8[] = { 0x65, 0x00, 0x00, 0x00, 0x34, 0x52, 0x4b, 0x70, 0x39, 0x30, 0x50, 0x67, 0x00, 0x00, 0x00, 0x02 };
+		dt_prop(&w, "function-pmu_exton", bb8, sizeof(bb8));
+		static const unsigned char bb9[] = { 0x3f, 0x00, 0x00, 0x00 };
+		dt_prop(&w, "imeisv", bb9, sizeof(bb9));
+		static const unsigned char bb10[] = { 0xd0, 0x00, 0x00, 0x00, 0x43, 0x74, 0x72, 0x50, 0xd4, 0x00, 0x00, 0x00 };
+		dt_prop(&w, "function-pcie_port_control", bb10, sizeof(bb10));
+		static const unsigned char bb11[] = { 0x62, 0x61, 0x73, 0x65, 0x62, 0x61, 0x6e, 0x64, 0x2c, 0x69, 0x31, 0x39, 0x00 };
+		dt_prop(&w, "compatible", bb11, sizeof(bb11));
+		static const unsigned char bb12[] = { 0x04, 0x00, 0x00, 0x00 };
+		dt_prop(&w, "default-options", bb12, sizeof(bb12));
+		static const unsigned char bb13[] = { 0xfa, 0x00, 0x00, 0x00, 0x43, 0x43, 0x41, 0x53, 0x30, 0x64, 0x63, 0x6c, 0x30, 0x6d, 0x61, 0x63, 0x31, 0x6d, 0x61, 0x63, 0x32, 0x6d, 0x61, 0x63, 0x33, 0x6d, 0x61, 0x63, 0x34, 0x6d, 0x61, 0x63, 0x35, 0x6d, 0x61, 0x63, 0x36, 0x6d, 0x61, 0x63, 0x37, 0x6d, 0x61, 0x63, 0x38, 0x6d, 0x61, 0x63, 0x39, 0x6d, 0x61, 0x63, 0x41, 0x6d, 0x61, 0x63, 0x42, 0x6d, 0x61, 0x63, 0x43, 0x6d, 0x61, 0x63, 0x44, 0x6d, 0x61, 0x63, 0x45, 0x6d, 0x61, 0x63, 0x46, 0x6d, 0x61, 0x63, 0x78, 0x6f, 0x72, 0x70 };
+		dt_prop(&w, "function-sac", bb13, sizeof(bb13));
+		static const unsigned char bb14[] = { 0x66, 0x75, 0x6e, 0x63, 0x74, 0x69, 0x6f, 0x6e, 0x2d, 0x63, 0x6f, 0x72, 0x65, 0x64, 0x75, 0x6d, 0x70, 0x00 };
+		dt_prop(&w, "backpowering-alias0", bb14, sizeof(bb14));
+		static const unsigned char bb15[] = { 0x62, 0x61, 0x73, 0x65, 0x62, 0x61, 0x6e, 0x64, 0x00 };
+		dt_prop(&w, "device_type", bb15, sizeof(bb15));
+		static const unsigned char bb16[] = { 0x29, 0x00, 0x00, 0x00, 0x4f, 0x49, 0x50, 0x47, 0x2d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+		dt_prop(&w, "function-reset_det", bb16, sizeof(bb16));
+		static const unsigned char bb17[] = { 0xfa, 0x00, 0x00, 0x00, 0xf4, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe8, 0x03, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00 };
+		dt_prop(&w, "config", bb17, sizeof(bb17));
+		dt_end(&w);
+	}
+
 	/* IOKit publishes its NVRAM object on this node; without it IOKit asserts. */
 	dt_begin(&w, "options");
 	dt_end(&w);
@@ -698,13 +773,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * this loader stays on while it watches is not the kernel's, nor any the firmware runs.
 	 */
 	uint64_t cpu_mpidr[8] = { kernel_mpidr };
-	int cpu_count = 1, boot_core = (int)(kernel_mpidr >> plat->core_shift);
+	int cpu_count = 1, boot_core = mpidr_core(plat, kernel_mpidr);
 
 	if (more_cores) {
 		for (int distance = 1; distance < plat->cores; distance++) {
 			for (int side = 0; side < 2; side++) {
 				int core = side == 0 ? boot_core + distance : boot_core - distance;
-				uint64_t mpidr = (uint64_t)core << plat->core_shift;
+				uint64_t mpidr = core_mpidr(plat, core);
 				int64_t state;
 
 				if (core < 0 || core >= plat->cores || mpidr == this_mpidr) {
@@ -742,7 +817,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		dt_prop_u64(&w, "peripheral-frequency", 24000000ULL);
 		/* the kernel's Edge scheduler places threads by the cluster type: E for the slower cores, P for the rest
 		 * (XNU's ml_parse_cpu_topology reads it as a number, 'E' or 'P') */
-		if (plat->small_cores & (1u << ((cpu_mpidr[i] >> plat->core_shift) & 31))) {
+		if (plat->small_cores & (1u << (mpidr_core(plat, cpu_mpidr[i]) & 31))) {
 			dt_prop_u32(&w, "small-core", 1);
 			dt_prop_u32(&w, "cluster-type", 'E');
 		} else {
@@ -765,6 +840,15 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	if (camera_requested) {
 		dt_begin(&w, "isp");
 		dt_prop_u32(&w, "camera-rear", 1);
+		if (camera_front) {
+			dt_prop_u32(&w, "camera-front", 1);
+		}
+		dt_end(&w);
+	}
+	/* With qsee=1 (the fingerprint sensor in the display): the node by which MobileGestalt says there is Touch ID. No driver matches it */
+	if (fingerprint_requested) {
+		dt_begin(&w, "mesa");
+		dt_prop_u32(&w, "mesaType", 0);
 		dt_end(&w);
 	}
 	dt_begin(&w, "gic");

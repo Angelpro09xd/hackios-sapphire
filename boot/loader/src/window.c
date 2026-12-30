@@ -68,6 +68,17 @@ choose_window(const struct payload_info *pi)
 	if (win_size != 0) {
 		return 1;
 	}
+#ifdef LOW_DMA_LIMIT
+	/* (before the window: under it, so that it does not cut the RAM above in two) */
+	if (low_dma == 0) {
+		uint64_t under = LOW_DMA_LIMIT;
+		if (!EFI_ERROR(BS->allocate_pages(AllocateMaxAddress, EfiLoaderData, LOW_DMA_SIZE >> 12, &under)) &&
+		    (under >= pay_hi || under + LOW_DMA_SIZE <= pay_lo)) {
+			low_dma = under;
+			print("low DMA memory %x, under the window\n", low_dma);
+		}
+	}
+#endif
 	if (EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver))) {
 		print("GetMemoryMap failed\n");
 		return 0;

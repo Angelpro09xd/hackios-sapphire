@@ -814,6 +814,9 @@ static void map_build(const uint8_t *dtb, uint8_t *base, uint64_t image_bytes)
 	map_take(at, ((uint64_t)(uintptr_t)dtb + be32(dtb + 4) - at + PAGE - 1) / PAGE, EfiBootServicesData);
 }
 
+/* sapphire: what needs 32-bit addresses stays under this, so that the RAM above is one piece for the kernel */
+#define LOW_LIMIT 0x8FFFFFFFULL
+
 /* --- the boot services ---------------------------------------------------------------------------------------- */
 static efi_status bs_allocate_pages(int how, int type, uint64_t pages, uint64_t *memory)
 {
@@ -1569,17 +1572,17 @@ static void ufs_start(void)
 		return;
 	}
 	/* (below 4 GB: the list, the command descriptor, the bounce buffer) */
-	at = 0xffffffffULL;
+	at = LOW_LIMIT;
 	if (bs_allocate_pages(AllocateMaxAddress, EfiBootServicesData, 1, &at) != EFI_SUCCESS) {
 		return;
 	}
 	uint64_t list = at;
-	at = 0xffffffffULL;
+	at = LOW_LIMIT;
 	if (bs_allocate_pages(AllocateMaxAddress, EfiBootServicesData, UFS_UCD_BYTES / PAGE, &at) != EFI_SUCCESS) {
 		return;
 	}
 	ufs_ucd = (uint8_t *)(uintptr_t)at;
-	at = 0xffffffffULL;
+	at = LOW_LIMIT;
 	if (bs_allocate_pages(AllocateMaxAddress, EfiBootServicesData, UFS_BOUNCE / PAGE, &at) != EFI_SUCCESS) {
 		return;
 	}
