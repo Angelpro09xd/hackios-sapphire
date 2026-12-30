@@ -2,6 +2,10 @@
   <img src="doc/assets/logo.png" alt="HackiOS" width="160">
 </p>
 
+> **This is the port to the Redmi Note 13 4G (`sapphire`): iOS 27.2, running natively.** What works, how it is built and what you must
+> supply yourself: **[sapphire/README.md](sapphire/README.md)** · **[En español](sapphire/README.es.md)**. What follows is HackiOS's own
+> README; HackiOS is the project this port is made from.
+
 # What is this kernel?
 
 HackiOS XNU is Apple's XNU, the kernel of Darwin, made to boot on Qualcomm phones and in QEMU. XNU joins the Mach kernel

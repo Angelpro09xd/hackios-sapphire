@@ -1,0 +1,4 @@
+# Experiment: hand process 1 over to the real Darwin launchd.
+# (the passcode, from the data volume, before anything asks whether there is one)
+/darwin/bin/codigo load
+exec /sbin/launchd.darwin

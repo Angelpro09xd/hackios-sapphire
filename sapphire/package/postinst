@@ -1,0 +1,5 @@
+#!/var/jb/bin/sh
+# tweaks came or went: Sileo is told to offer "Restart SpringBoard" (its control descriptor is in SILEO, Cydia's in CYDIA)
+[ "$1" = triggered ] || exit 0
+for v in "$SILEO" "$CYDIA"; do set -- $v; [ -n "$1" ] || continue; echo "finish:restart" >&"$1"; break; done
+exit 0

@@ -15,6 +15,10 @@
 - `tools/`, `tests/`, `pexpert/boards/`, `SETUP/` of this repository and the documentation written
   for it: MIT (`LICENSE`).
 
+## The Redmi Note 13 4G (`sapphire`)
+
+The changes for that phone, and what they come from (topaz-woa, ios-topaz, ios-sweet): [sapphire/CREDITS.md](sapphire/CREDITS.md).
+
 ## Files inside the kernel overlay that keep their own licence
 
 - `bsd/miscfs/apfs/libdeflate/`, `apfs_deflate.c`: libdeflate, MIT (Eric Biggers; Google LLC)

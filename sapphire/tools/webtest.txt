@@ -1,0 +1,8 @@
+B=/var/jb/usr/bin; R=/private/var/root/seed/ritmo; export TODOS=1; O=/private/var/tmp/cpu.txt; : > $O
+c(){ n=$1; shift; echo "== $n" >> $O; /bin/ps axo pid,time,comm >> $O; echo -- >> $O; t0=$($B/date +%s%N); "$@"; t1=$($B/date +%s%N); /bin/ps axo pid,time,comm >> $O; echo "SECS $(( (t1-t0)/1000000000 )).$(( (t1-t0)/100000000%10 ))" >> $O; }
+U="swipe 0.5 0.75 0.5 0.3 120 wait 1.2"; D="swipe 0.5 0.35 0.5 0.75 120 wait 1.2"
+i=0; for u in https://es.wikipedia.org/wiki/Madrid https://www.elpais.com https://www.xataka.com https://www.apple.com/es; do i=$((i+1))
+c carga$i sh -c "/private/var/root/seed/abre -u $u >/dev/null 2>&1; $B/sleep 6"
+c scroll$i $R scroll$i $U $U $D
+/private/var/root/seed/foto > /private/var/tmp/w$i.raw
+done

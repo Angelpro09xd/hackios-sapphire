@@ -1,0 +1,8 @@
+Package: com.sapphire.tweaks
+Name: Sapphire
+Version: @VERSION@
+Architecture: iphoneos-arm64
+Section: System
+Maintainer: Angelpro09_Dev
+Description: Tweaks for iOS 27 on the Redmi Note 13 4G: a lighter interface, 108 MP photographs, headphones, and the settings of tweaks inside Settings.
+Depends: ellekit
