@@ -6,6 +6,9 @@ What was checked for this release, on Ubuntu under WSL with LLVM 20 and the iPho
 - with the firmware headers and the phone's own board values it gives the same code as the kernel the author's phone runs;
 - everything in `sapphire/` builds with `sapphire/build.sh`.
 
+**Known:** HackiOS's host tests (`make check`) were not brought up to date with this port. On the author's machine 40 of them already fail in
+HackiOS's source as published, and more fail here: most because their stand-ins for the kernel lack the functions this port adds.
+
 **Not checked:** starting from nothing on a second phone. The steps after the kernel are an outline of what was done on one phone, not a
 tested recipe.
 
