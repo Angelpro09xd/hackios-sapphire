@@ -11,8 +11,8 @@
 name: check
 
 on:
-  push:
-  pull_request:
+  # (by hand only, in this port: HackiOS's own checks also look at its history, which is not here)
+  workflow_dispatch:
 
 permissions:
   contents: read
