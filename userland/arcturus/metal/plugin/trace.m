@@ -55,6 +55,18 @@ hm_skip_word(void)
 			}
 		}
 	}
+	static char now[128];
+	static unsigned known = ~0u;
+	const unsigned generation = hm_live_generation();
+
+	if (known != generation) {
+		known = generation;
+		if (!hm_live_value("skip", now, sizeof(now))) now[0] = 0;
+		for (char *c = now; *c != 0; c++) {
+			if (*c == '_') *c = ' ';
+		}
+	}
+	if (now[0] != 0) return now;
 	return word[0] != '\0' ? word : NULL;
 }
 

@@ -304,7 +304,10 @@ void hm_heap_part_end(struct hm_heap_part *part);
 	void (^_deallocator)(void *, NSUInteger);
 	void *_callerBytes;
 	NSUInteger _callerLength;
+	BOOL _live;                         /* the caller's bytes are there until the deallocator is called, and may change */
 }
+- (const uint8_t *)darwinCallerBytes;
+- (NSUInteger)darwinCallerLength;
 - (instancetype)initWithDarwinDevice:(ArcturusDevice *)device length:(NSUInteger)length;
 - (instancetype)initWithDarwinDevice:(ArcturusDevice *)device length:(NSUInteger)length zero:(BOOL)zero;
 - (void)darwinSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length;
@@ -330,6 +333,7 @@ void hm_heap_part_end(struct hm_heap_part *part);
 	MTLTextureUsage _usage;             /* what arcturus-engine was given: ShaderRead, ShaderWrite, or both */
 	MTLResourceOptions _askedOptions;   /* the descriptor's, for -unfilteredResourceOptions; what was GIVEN is shared memory */
 	BOOL _memoryless;                   /* asked for with MTLStorageModeMemoryless: nothing of it is kept past a pass */
+	MTLTextureUsage _keptFor;
 	BOOL _poolable;                     /* ... and made by arcturus_engine_texture_new_levels: its memory goes to hm_memoryless_give */
 	unsigned _shape[5];                 /* ... its type, format, width, height and levels there */
 	BOOL _allowGPUOptimizedContents;    /* the descriptor's word; the layout is linear either way */
@@ -353,6 +357,14 @@ void hm_heap_part_end(struct hm_heap_part *part);
 	MTLPixelFormat _ycbcrFormat;        /* ... and the private format it was asked as (500, 540), which it answers */
 	void *_deallocBytes;
 	NSUInteger _deallocLength;
+	/* A texture over a no-copy buffer: QuartzCore makes one over the memory an application shares with the window server (a
+	 * CABackingStore) and the application draws there again without a word, since Apple's GPU reads that memory itself. Here
+	 * the rows are a copy, so they are summed when the texture is bound and taken again when the sum is another. */
+	ArcturusBuffer *_liveBuffer;        /* (retained: its caller's bytes are there for as long) */
+	NSUInteger _liveOffset, _livePitch, _liveRows;
+	BOOL _liveCopy;                     /* _texture has rows of its own, not the buffer's */
+	uint64_t _liveSum;
+	double _liveLooked;
 	NSUInteger _askedSamples;           /* a multisample texture given fewer samples than asked (hm_target_samples): what it answers */
 	MTLPixelFormat _askedFormat;        /* a Depth16Unorm texture, kept as Depth32Float (hm_depth16): the format it answers */
 }
@@ -384,9 +396,12 @@ void hm_heap_part_end(struct hm_heap_part *part);
 #define HM_CACHE_SEED HM_IMAGE_ROOT "/share/arcturus-engine-cache"     /* the same, baked into the image (read-only) */
 - (void)darwinShadowYCbCr:(IOSurfaceRef)surface format:(MTLPixelFormat)format;
 - (void)darwinRefreshShadow;
+- (void)darwinSetLive:(ArcturusBuffer *)buffer offset:(NSUInteger)offset pitch:(NSUInteger)pitch rows:(NSUInteger)rows copy:(BOOL)copy;
 - (void)darwinSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length;
 - (unsigned)darwinStorageKind;   /* metal_fps=timeline: 0 a surface's, else 1 + its storage mode */
 - (BOOL)darwinMemoryless;         /* asked for with MTLStorageModeMemoryless */
+- (void)darwinSayFormat:(MTLPixelFormat)format;
+- (void)darwinKeepMemoryFor:(MTLTextureUsage)usage;   /* ... of that use (hm_memoryless_take's) */
 - (void)darwinKeepMemoryAs:(const unsigned *)shape;   /* its memory to hm_memoryless_give at dealloc, as a texture of SHAPE */
 - (void)darwinAskedSamples:(NSUInteger)count;   /* a multisample texture given fewer samples (hm_target_samples): the count it answers */
 - (void)darwinAskedFormat:(MTLPixelFormat)format;   /* a Depth16Unorm texture kept as Depth32Float: the format it answers */
@@ -577,20 +592,27 @@ hm_clamped(id sampler, float from, float to)
 	struct {
 		uint64_t hash;
 		arcturus_engine_program *prog;
-		uint8_t bytes[64];
-		uint8_t len;
+		uint8_t bytes[512];
+		uint16_t len;
 	} _specFast[32];
 	uint8_t _specFastNext;
 	pthread_mutex_t _specLock;
 	/* which of those bytes choose the path (arcturus_engine_function_control_bytes, once: 1 each), when known; the rest --
 	 * colours, opacities, sizes, which change every frame of an animation -- are read by the specialised program as by
 	 * the uber shader, and a specialisation is one for each content of the bytes that choose */
-	uint8_t _specFold[256];
+	uint8_t _specFold[512];
 	BOOL _specFoldKnown, _specFoldAsked;
 	/* the specialisations compiled so far, and the time they took together (darwinProgramFor:: cheap ones are compiled in
 	 * the draw that first needs them) */
 	unsigned _specCompiled;
 	uint64_t _specCompileNs;
+	/* the values each word that chooses has had: a word of more than HM_SPEC_KINDS of them is an animation's, not a choice, and is read
+	 * by the program from then on (darwinNarrowBy:). _specGen: how many times that made the choosing bytes others; _specOld: the
+	 * programs of before, which draws under way may hold */
+	uint32_t _specSeen[128][12];
+	uint8_t _specKinds[128];
+	unsigned _specGen;
+	NSMutableArray *_specOld;
 	uint32_t _specRecentNs[8];   /* the last 8 compiles' times (cheap: most of them under HM_SPEC_SYNC_US) */
 	/* (metal_fps) the draws since the last line: specialised, and drawn by the pipeline's own program -- the buffer missing or
 	 * short, the bytes that choose not known yet, the content's program compiling, HM_SPEC_MAX reached, refused */
@@ -600,6 +622,11 @@ hm_clamped(id sampler, float from, float to)
 	BOOL _pathKeepsOnZero;   /* path_blit: its colour times a coverage of 0 leaves the attachments as they were */
 	BOOL _pathZeroes;        /* path_blit, path_clear: it writes the mask, unblended: 0 wherever it draws */
 	BOOL _blends;            /* into colour attachment 0 */
+	arcturus_engine_program *_white;   /* opaque white through the same vertex stage: the inside of a rounded rectangle, or NULL */
+	unsigned _whiteUv;       /* where a vertex has its texture coordinate */
+	char _attachSays[320];
+	arcturus_engine_program *_unblended;   /* it writes attachment 1 alone, over what is there: the same without blending, or NULL (_overZero) */
+	BOOL _cutsHole, _overOne;   /* attachment 1 times (1 - alpha), nothing added; attachment 0 under what attachment 1 multiplies */
 	unsigned _colorWrites;   /* the colour attachments it writes (arcturus_engine_program_color_writes) */
 }
 - (instancetype)initWithDarwinDevice:(ArcturusDevice *)device program:(arcturus_engine_program *)program
@@ -609,8 +636,15 @@ hm_clamped(id sampler, float from, float to)
 - (unsigned)darwinPathShift;
 - (BOOL)darwinPathKeepsOnZero;
 - (BOOL)darwinPathZeroes;
+- (arcturus_engine_program *)darwinUnblended;
+- (BOOL)darwinCutsHole;
+- (BOOL)darwinOverOne;
 - (unsigned)darwinColorWrites;
+- (const char *)darwinAttachSays;   /* its attachments, for arcturus.live's masks=1 */
 - (BOOL)darwinBlends;       /* into colour attachment 0 */
+- (void)darwinMakeWhite:(NSData *)vsAir constants:(const arcturus_engine_constant *)constants count:(unsigned)count descriptor:(MTLRenderPipelineDescriptor *)descriptor;
+- (arcturus_engine_program *)darwinWhite;
+- (unsigned)darwinWhiteUv;   /* (made with hm_set_vertex_descriptor, device_pipelines.m) */
 - (void)darwinKeepFragment:(NSData *)air constants:(const arcturus_engine_constant *)constants count:(unsigned)count;
 - (arcturus_engine_program *)darwinProgramFor:(arcturus_engine_buffer *const *)buffers offsets:(const uint64_t *)offsets count:(unsigned)count;
 - (void)darwinSpecSaid:(unsigned)why;
@@ -647,7 +681,16 @@ struct hm_cb_part {
 };
 
 #define HM_SURFACES 4
+/* a pass that did nothing but copy a rectangle of FROM into TO, pixel for pixel, each where it was: number ENCODER of its command buffer's */
+struct hm_same_copy {
+	const void *from, *to;                   /* arcturus_engine_texture, compared and never followed */
+	float box[4];
+	unsigned encoder;
+};
+
 @interface ArcturusCommandBuffer : _MTLCommandBuffer {
+	struct hm_same_copy _sameCopy;
+	unsigned _encoders;                      /* made so far, of whatever kind */
 	ArcturusCommandQueue *_queue;
 	arcturus_engine_cb *_cb;
 	NSMutableArray *_scheduled, *_completed; /* handler blocks, copied to the heap */
@@ -675,6 +718,8 @@ struct hm_cb_part {
 	unsigned _surfaceCount;
 	BOOL _surfacesUnknown;                   /* ... more of them, or something that is not a pass may write one */
 }
+- (struct hm_same_copy *)darwinSameCopy;
+- (unsigned)darwinEncoders;
 - (id)device;
 - (id)commandQueue;
 - (CFTimeInterval)GPUStartTime;
@@ -782,6 +827,10 @@ struct hm_color_resolve { ArcturusTexture *from, *to; unsigned level, slice; };
 	BOOL _resolving[8];                         /* the store action resolves (2, 3, or Unknown with a resolveTexture): at -endEncoding */
 	struct hm_depth_resolve _depthResolve, _stencilResolve;
 	struct arcturus_engine_render_pass _pass;      /* its darwin texture, load and store actions, clear colour */
+	unsigned _encoderNumber; BOOL _boxWhole;       /* its command buffer's count; -darwinBox: gives what is off the target too */
+	BOOL _zeroed; float _zeroBox[4];               /* the last draw wrote 0 into colour attachment 1 alone, over this rectangle */
+	unsigned _hole; BOOL _inHole, _holeGoes;       /* 1: colour attachment 1 is 0 all over _holeBox, and what was drawn there since is outside it */
+	float _holeBox[4]; int _holePx[4];             /* ...its edges, and the pixels whose centres are within: from, up to */
 	unsigned _drawNumber;                          /* (metal_skip_draws) of its draws so far */
 	ArcturusRenderPipelineState *_pipeline;
 	struct arcturus_engine_viewport _viewport;
@@ -811,6 +860,7 @@ struct hm_color_resolve { ArcturusTexture *from, *to; unsigned level, slice; };
 	NSMutableIndexSet *_visibilityCounted;      /* the result words (offset / 8) a draw of this encoder has counted into */
 	struct ca_paths_map _mask;                  /* CoreAnimation's path mask: each band's columns where it may not be 0 */
 	BOOL _drew;                                 /* a draw of it was recorded: the pass resolves what it resolves itself */
+	BOOL _inRounded, _whiteNow;                 /* -darwinRounded: is drawing; with the pipeline's white program */
 	BOOL _inPathDraw;                           /* -darwinPathDraw: is drawing (its draw is not judged again) */
 	BOOL _vsTexDirty;                           /* vertex textures/samplers need syncing to core before draw */
 }
@@ -978,6 +1028,7 @@ void hm_tight_level(NSUInteger width, NSUInteger height, NSUInteger levels, unsi
 
 /* reflection.m */
 NSArray *hm_refl_parse(const char *text);
+void hm_stitch_hook(void);
 MTLRenderPipelineReflection *hm_refl_render(MTLRenderPipelineDescriptor *descriptor);
 MTLComputePipelineReflection *hm_refl_compute(id function);
 BOOL hm_layered(unsigned type);
@@ -1063,6 +1114,9 @@ unsigned hm_gmem_max_tiles(void); /* metal_gmem_max_tiles=N: tile cap for single
 BOOL hm_touch_lat_on(void);
 extern struct hm_fps hm_fps;
 BOOL hm_fps_draws(void);
+BOOL hm_live_value(const char *key, char *out, size_t cap);     /* live.m */
+int hm_live_int(const char *key, int elsewise);
+unsigned hm_live_generation(void);
 unsigned hm_gmem_draws(void);
 BOOL hm_fps_on(void);
 void hm_fps_note(BOOL present, double gpu, double latency, arcturus_engine_cb *cb);
@@ -1081,6 +1135,7 @@ void *hm_sampler(void *unused);
 void hm_sample_report(void);
 
 /* timeline.m */
+void hm_fps_look(void);
 BOOL hm_timeline_on(void); /* metal_fps=timeline */
 BOOL hm_timeline_texture(void);
 void hm_timeline(double created, double committed, double completed, double gpu);

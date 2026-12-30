@@ -576,7 +576,7 @@ HM_REFUSES_OUT_LOUD
 
 	HM_ONCE("a no-copy buffer was asked for; its bytes are copied into GPU memory, so neither side sees the other's later "
 		"writes\n");
-	if (buffer != nil && deallocator != nil) {
+	if (buffer != nil) {                    /* (without a deallocator too: the caller's bytes are to be there while the GPU may read) */
 		[buffer darwinSetDeallocator:deallocator bytes:bytes length:length];
 	}
 	return buffer;

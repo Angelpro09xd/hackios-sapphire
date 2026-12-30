@@ -48,8 +48,8 @@ Way wayCpp(const Pass& p) {
 bool tilesCpp(const Pass& p, uint32_t weight) { return weight >= barCpp(p) || p.samples > 1 || (p.is & Pass::kPromoted) != 0; }
 
 uint64_t likeKeyCpp(uint64_t kind, uint32_t ordinal, uint32_t weight) {
-    const uint64_t tier = weight <= 2 ? 0 : weight < 12 ? 1 : weight < 36 ? 2 : 3;
-    return (kind * 0x100000001b3ull ^ (uint64_t(ordinal) << 10 | tier << 8 | 0xa5)) | 1;
+    const uint64_t tier = weight <= 2 ? 0 : weight < 12 ? 1 : weight < 36 ? 2 : weight < 80 ? 3 : weight < 160 ? 4 : weight < 256 ? 5 : weight < 384 ? 6 : 7;
+    return (kind * 0x100000001b3ull ^ (uint64_t(ordinal) << 11 | tier << 8 | 0xa5)) | 1;
 }
 
 bool verdictCpp(Times& t) {
@@ -60,6 +60,15 @@ bool verdictCpp(Times& t) {
     if (t.runs[1] == 0) return heavy && t.asked % kProbeEvery == 1;
     const bool better = t.us[1] < (heavy ? 0.95 : 0.85) * t.us[0];
     return t.asked % kRetryEvery == 0 ? !better && heavy : better;
+}
+
+bool demotesCpp(Times& t) {
+    if (t.runs[1] < 2) return false;
+    t.asked++;
+    if (t.runs[0] < 2) return t.us[1] >= kDemoteUs && t.asked % 6 == 3;
+    const bool better = t.us[0] < 0.97 * t.us[1];
+    const double ratio = better ? t.us[1] / t.us[0] : t.us[0] / t.us[1];
+    return t.asked % (ratio > 1.4 ? 512 : ratio > 1.1 ? 128 : 48) == 0 ? !better : better;
 }
 
 bool prefersTilesCpp(Times& t) {

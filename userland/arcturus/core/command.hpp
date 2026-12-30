@@ -273,6 +273,14 @@ public:
     // The next draw's triangles cover every pixel of its pass's window: who drew it knows its vertices, this engine does
     // not. If the draw also replaces what it covers, the pass's draws before it are not made (command_render.cpp: hides).
     void setCovers() { covers_ = true; }
+    // (for the next draw alone) the draw is the rectangle of these edges, in pixels: left, top, right, bottom. A draw that
+    // replaces what it covers leaves out each earlier one of its pass whose rectangle is within its own.
+    void setBox(const float edges[4]) { memcpy(box_, edges, sizeof box_), boxed_ = true; }
+    // (for the next draw alone) it writes, unblended, every pixel and every attachment that the draw just before it wrote, itself
+    // such a rectangle: that one is left out
+    void setDropsLast() { dropsLast_ = true; }
+    // (for the next draw alone) nothing from it on reads what the last rectangle of these very edges wrote: it is left out
+    void setDropsBox(const float edges[4]) { memcpy(dropBox_, edges, sizeof dropBox_), dropsBox_ = true; }
     uint32_t hiddenDraws() const { return hiddenDraws_; }
     void setGmemMaxTiles(uint32_t tiles) { gmemMaxTiles_ = tiles; }
     // what a pass weighs against that bar (tile_choice::weight)
@@ -290,6 +298,8 @@ public:
     size_t streamWords() const { return stream_.words().size(); }
     size_t streamCapacity() const { return stream_.capacity(); }   // (words it holds room for: the queue's memory, takePass)
     std::vector<PassTime> passTimes() const;
+    // passTimes' I alone, without a copy of them all: how many there are; T set when I is one of them
+    size_t passTime(size_t i, PassTime& t) const;
     // why profiled pass I of a draw was drawn in sysmem ("" for a GMEM pass, or one not profiled); valid while the buffer lives
     const char* passSysmemWhy(size_t i) const { return i < profiled_.size() ? profiled_[i].sysmemWhy.c_str() : ""; }
     const char* passReader(size_t i) const { return i < profiled_.size() ? profiled_[i].reader.c_str() : ""; }
@@ -315,6 +325,11 @@ private:
     uint32_t gmemOff_ = 0;
     uint32_t staticsExclude_ = 0;
     uint32_t gmemMinDraws_ = 0;
+    float box_[4] = {};
+    bool boxed_ = false;
+    float dropBox_[4] = {};
+    bool dropsBox_ = false;         // (setDropsBox: for the next draw alone)
+    bool dropsLast_ = false;        // (setDropsLast: for the next draw alone)
     bool covers_ = false;           // (setCovers: for the next draw alone)
     uint32_t hiddenDraws_ = 0;      // how many draws were dropped as covered by a later one of their pass
     uint32_t gmemMaxTiles_ = 0;
@@ -431,6 +446,13 @@ private:
         bool nonStatic = false;     // a draw of the pass went into the groups by register: no static group after it (command_render.cpp)
         bool lastFetched = false;   // the last draw read its attachments (render::encodeInPass's AFTER_FETCH for the next)
         bool stores = false;        // a draw's stage writes device buffers or textures: a barrier ends the pass (barrier)
+        // the draws so far that are rectangles (setBox): their edges and their words, in the pass's stream and, when the pass is
+        // recorded both ways, in SYS_STREAM
+        struct Box {
+            float edges[4];
+            size_t at, end, sysAt, sysEnd;
+        };
+        std::vector<Box> boxes;
         size_t from = 0;            // where the pass begins in STREAM_ (a pass in neither tiles nor both ways)
         uint32_t drawn = 0;         // the attachments its draws so far may have written, as a mask, tiles or not
         bool counted = false;       // a draw of it was counted (Draw::visibilityMode)
@@ -589,6 +611,7 @@ public:
     // full-screen layers each, took 7 to 9 ms in sysmem (every layer read and written through memory) and stayed there.
     // The dearer mode is tried again every kRetryEvery-th time, what a pass costs drifting.
     bool likeVerdict(uint64_t key);
+    bool likeDemotes(uint64_t key);    // (tile_choice::demotes: memory for a pass its weight puts in tiles)
     // What tells passes into one kind of target apart: the draws the pass at that place in a command buffer (the Nth into
     // this kind of target) had the last time, which preferGmem's key takes in as a class (a frame of CoreAnimation is
     // the same passes in the same order as the one before it, light or heavy). 0 when not seen yet.

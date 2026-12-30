@@ -697,6 +697,10 @@ int air_module_stage(void *mem_ctx, const void *bitcode, size_t size, const char
 int air_module_reflection(void *mem_ctx, const void *bitcode, size_t size, const char **out,
                           const char **error);
 
+/* the same of a [[stitchable]] function: its return and arguments, a line a type (air_to_nir.c: stitch_type) */
+int air_module_stitch_reflection(void *mem_ctx, const void *bitcode, size_t size, const char **out,
+                                 const char **error);
+
 /* The entry point's [[stage_in]] attributes (vertex inputs, or a kernel's): their
  * [[attribute(n)]] into LOCATIONS and their MSL type names ("float3") into TYPES, at
  * most MAX. Returns how many, -1 when the module cannot be read. */

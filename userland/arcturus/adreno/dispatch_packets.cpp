@@ -50,7 +50,7 @@ void writeCpp(pm4::Stream& stream, const Dispatch& d) {
         stream.registers(REG_A6XX_SP_CS_CONFIG, v, 2);
     }
     reg(stream, REG_A6XX_SP_CS_CTRL_REG0,
-        spCsCtrlReg0(k.full, k.half, k.branches, threads, (k.is & Shader::kMerged) != 0, (k.is & Shader::kEarlyPreamble) != 0));
+        spCsCtrlReg0(k.full, k.half, k.branches, kSupportsDoubleThreadsize ? threads : THREAD128, (k.is & Shader::kMerged) != 0, (k.is & Shader::kEarlyPreamble) != 0));
     // the shared memory and constant split, in both the SP's and (gen4's) the HLSQ's copy, the same value: Gallium gives
     // the HLSQ the real size where computerator writes 1, and the one that is right when they disagree is not measured
     uint32_t ctrl1 = spCsCtrlReg1(d.shared, k.constants);
@@ -59,8 +59,10 @@ void writeCpp(pm4::Stream& stream, const Dispatch& d) {
         reg(stream, REG_A6XX_HLSQ_CS_CTRL_REG1, ctrl1);
     }
     {
-        uint32_t v[2] = {csCntl0(d.groupId, d.localId), csCntl1(threads)};
+        uint32_t v[2] = {csCntl0(d.groupId, d.localId), csCntl1(kSupportsDoubleThreadsize ? threads : THREAD128)};
         stream.registers(REG_A6XX_HLSQ_CS_CNTL_0, v, 2);   // HLSQ_CS_CNTL_0, HLSQ_CS_CNTL_1
+        // (the A610 reads the wave size from HLSQ_FS_CNTL_0 and wants THREAD128 here: fd6_compute.cc cs_program_emit)
+        if (!kSupportsDoubleThreadsize) reg(stream, REG_A6XX_HLSQ_FS_CNTL_0, A6XX_HLSQ_FS_CNTL_0_THREADSIZE(threads));
         if (is(Dispatch::kCopies)) {
             stream.registers(REG_A6XX_SP_CS_CNTL_0, v, 2); // SP_CS_CNTL_0, SP_CS_CNTL_1 (has_lpac)
         }

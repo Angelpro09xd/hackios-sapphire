@@ -73,7 +73,11 @@ impl Plan {
     /// height with the widest that fits it) the nearest to as tall as wide, while there are no more than a quarter more.
     fn choose_width(&self, w: u32, h: u32) -> u32 {
         let across = |cols: u32| w.div_ceil(cols).next_multiple_of(ALIGN_W);
-        let cols = w.next_multiple_of(ALIGN_W).div_ceil(MAX_W);
+        let mut cols = w.next_multiple_of(ALIGN_W).div_ceil(MAX_W);
+        // (more of them where not one row of granules this wide fits: the 128 KiB of an A610, several attachments)
+        while self.rows_of(across(cols)) < ALIGN_H && across(cols) > ALIGN_W {
+            cols += 1;
+        }
         let strip = across(cols);
         let rows = self.rows_of(strip);
         if self.square == 0 || rows < ALIGN_H {
@@ -225,6 +229,21 @@ mod tests {
         let was = p;
         assert!(!p.tile([0, 0, 1079, 2399]));
         assert_eq!(p, was);
+    }
+
+    #[test]
+    fn a_small_gmem_takes_more_columns() {
+        // an A610's 112 KiB below its caches, the glass's 20 bytes a pixel in three attachments
+        for square in [0, 1] {
+            let mut p = Plan { square, ..Plan::default() };
+            for (b, bpp) in p.colour.iter_mut().zip([8, 8, 4]) {
+                b.bpp = bpp;
+            }
+            p.first_shares(0x1c000);
+            assert!(p.tile([0, 0, 827, 1791]));
+            assert!(p.cols > 1 && p.cols * p.bin_w >= 828 && p.rows * p.bin_h >= 1792);
+            assert!(p.colour.iter().all(|b| p.bin_w * p.bin_h * b.bpp <= b.room));
+        }
     }
 
     #[test]

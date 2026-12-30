@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "plugin.h"
+#include <os/log.h>
 
 /* --- printing ----------------------------------------------------------------------------------------------- */
 
@@ -47,6 +48,8 @@ hm_print(const char *fmt, ...)
 		}
 		hm_print_fd = fd;
 		(void)!write(fd, line, strlen(line));
+		/* (an extension's stderr and console are both nowhere: what was refused in the wallpaper editor was in no log) */
+		if (!hm_window_server()) os_log(OS_LOG_DEFAULT, "%{public}s", line);
 	}
 }
 

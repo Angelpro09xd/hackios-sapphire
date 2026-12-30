@@ -85,10 +85,11 @@ void Stream::nop(uint32_t words) {
     words_.insert(words_.end(), words, 0u);
 }
 
-uint32_t Stream::dropDraws(size_t from) {
+uint32_t Stream::dropDraws(size_t from, size_t to) {
+    to = std::min(to, words_.size());
     uint32_t dropped = 0;
 
-    for (size_t at = from; at < words_.size();) {
+    for (size_t at = from; at < to;) {
         const uint32_t word = words_[at];
         const bool registers = (word >> 28) == 4;
         const uint32_t count = registers ? word & 0x7f : word & 0x3fff, opcode = (word >> 16) & 0x7f;

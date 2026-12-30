@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: MIT
  */
 #include "plugin.h"
+#include "white_fs_bc.h"
+
+BOOL hm_set_vertex_descriptor(arcturus_engine_program *program, MTLVertexDescriptor *descriptor);
 
 /* NEED bytes of the vertex stage's buffer I from its offset, or NULL */
 const void *
@@ -30,7 +33,24 @@ hm_vs_bytes(arcturus_engine_buffer *const *vs, const uint64_t *offsets, unsigned
 #define HM_SPEC_QUEUES 3
 #define HM_SPEC_MAX 1024
 #define HM_SPEC_SYNC_AFTER 8
+#define HM_SPEC_KINDS 12
 #define HM_SPEC_SYNC_US 1200
+
+/* The first vector of the shape's buffer is half its width, half its height, the MODE, and a weight: the shader loads the four at
+ * once, so all four were said to choose, and a panel that grew had a program compiled for each size (54 in one gesture).
+ * Only the mode chooses. */
+static void
+hm_narrow_fold(const char *name, uint8_t *fold, unsigned length)
+{
+	if (length != 288 || strstr(name, "glass_background_sdf") == NULL) return;
+	for (unsigned i = 0; i < 48; i++) if (i < 8 || (i >= 12 && i < 16) || i >= 32) fold[i] = 0;   /* (32 on: the corners, which move too) */
+	if (hm_fps_on() || hm_tracing()) {
+		char line[300]; unsigned n = 0;
+		for (unsigned i = 0; i < length && n + 6 < sizeof(line); i += 4) if (fold[i]) n += (unsigned)snprintf(line + n, sizeof(line) - n, " %u", i);
+		line[n] = 0;
+		hm_print("specialise: %s is chosen by the words at%s\n", name, line);
+	}
+}
 
 @implementation ArcturusRenderPipelineState
 
@@ -79,6 +99,33 @@ HM_REFUSES_OUT_LOUD
 	_darwinUniqueIdentifier = hm_next_resource_id();
 	_colorWrites = arcturus_engine_program_color_writes(program);
 	_blends = [[[descriptor colorAttachments] objectAtIndexedSubscript:0] isBlendingEnabled];
+	for (unsigned i = 0, at = 0; i < 4; i++) {
+		MTLRenderPipelineColorAttachmentDescriptor *c = [[descriptor colorAttachments] objectAtIndexedSubscript:i];
+		if ([c pixelFormat] == MTLPixelFormatInvalid || at >= sizeof(_attachSays) - 1) continue;
+		at += (unsigned)snprintf(_attachSays + at, sizeof(_attachSays) - at, "%u:%u%s w%lx %s s%lu/%lu d%lu/%lu op%lu ", i, (unsigned)[c pixelFormat], _colorWrites >> i & 1 ? "" : "(-)", (unsigned long)[c writeMask],
+			[c isBlendingEnabled] ? "blend" : "-", (unsigned long)[c sourceRGBBlendFactor], (unsigned long)[c sourceAlphaBlendFactor], (unsigned long)[c destinationRGBBlendFactor], (unsigned long)[c destinationAlphaBlendFactor], (unsigned long)[c rgbBlendOperation]);
+	}
+	/* (source over what is there, of attachment 1 alone: over a 0 that is the source itself) */
+	MTLRenderPipelineColorAttachmentDescriptor *c1 = [[descriptor colorAttachments] objectAtIndexedSubscript:1];
+	if (_colorWrites == 2 && [descriptor rasterSampleCount] <= 1 && [c1 isBlendingEnabled] && [c1 writeMask] == 0xf && ![descriptor isAlphaToCoverageEnabled] &&
+	    strncmp(arcturus_engine_program_name(program), "VfxXh+", 6) == 0 &&
+	    [c1 rgbBlendOperation] == MTLBlendOperationAdd && [c1 alphaBlendOperation] == MTLBlendOperationAdd &&
+	    [c1 sourceRGBBlendFactor] == MTLBlendFactorOne && [c1 sourceAlphaBlendFactor] == MTLBlendFactorOne) {
+		_unblended = arcturus_engine_program_new_unblended(program, 1);
+	}
+	if ([descriptor rasterSampleCount] <= 1 && ![descriptor isAlphaToCoverageEnabled]) {
+		MTLRenderPipelineColorAttachmentDescriptor *c0 = [[descriptor colorAttachments] objectAtIndexedSubscript:0];
+		const char *name = arcturus_engine_program_name(program);
+		const size_t n = strlen(name);
+		_cutsHole = _colorWrites == 2 && [c1 isBlendingEnabled] && [c1 writeMask] == 0xf && strncmp(name, "VfxXh+", 6) == 0 &&
+			    [c1 rgbBlendOperation] == MTLBlendOperationAdd && [c1 alphaBlendOperation] == MTLBlendOperationAdd &&
+			    [c1 sourceRGBBlendFactor] == MTLBlendFactorZero && [c1 sourceAlphaBlendFactor] == MTLBlendFactorZero &&
+			    [c1 destinationRGBBlendFactor] == MTLBlendFactorOneMinusSourceAlpha && [c1 destinationAlphaBlendFactor] == MTLBlendFactorOneMinusSourceAlpha;
+		_overOne = _colorWrites == 1 && [c0 isBlendingEnabled] && n > 7 && strcmp(name + n - 7, "_IsrcM1") == 0 &&
+			   [c0 rgbBlendOperation] == MTLBlendOperationAdd && [c0 alphaBlendOperation] == MTLBlendOperationAdd &&
+			   [c0 sourceRGBBlendFactor] == MTLBlendFactorOne && [c0 sourceAlphaBlendFactor] == MTLBlendFactorOne &&
+			   [c0 destinationRGBBlendFactor] == MTLBlendFactorOneMinusSourceAlpha && [c0 destinationAlphaBlendFactor] == MTLBlendFactorOneMinusSourceAlpha;
+	}
 	pthread_mutex_init(&_specLock, NULL);
 	hm_path_judge(descriptor, _colorWrites, &_pathRole, &_pathShift, &_pathKeepsOnZero, &_pathZeroes);
 	return self;
@@ -89,15 +136,60 @@ HM_REFUSES_OUT_LOUD
 - (BOOL)darwinPathKeepsOnZero { return _pathKeepsOnZero; }
 - (BOOL)darwinPathZeroes { return _pathZeroes; }
 - (unsigned)darwinColorWrites { return _colorWrites; }
+- (BOOL)darwinCutsHole { return _cutsHole; }
+- (BOOL)darwinOverOne { return _overOne; }
+- (arcturus_engine_program *)darwinUnblended { return _unblended; }
 - (BOOL)darwinBlends { return _blends; }
+- (const char *)darwinAttachSays { return _attachSays; }
+- (arcturus_engine_program *)darwinWhite { return _white; }
+- (unsigned)darwinWhiteUv { return _whiteUv; }
+
+/* CoreAnimation's rectangles with four uneven smooth corners (fragment functions ending in _Iues) are white times how much of
+ * the pixel the corners leave: 480 instruction words a pixel, 5.6 ms over the whole panel, for a 1 everywhere but at the
+ * corners. The program that writes the 1 alone; not made (NULL) when anything is not as expected. */
+- (void)darwinMakeWhite:(NSData *)vsAir constants:(const arcturus_engine_constant *)constants count:(unsigned)count descriptor:(MTLRenderPipelineDescriptor *)descriptor
+{
+	const char *name = arcturus_engine_program_name(_program), *plus = strchr(name, '+');
+	const size_t length = strlen(name);
+	/* (Tcim: times the colour its vertices give, which is then what the inside has, blended as the rest is) */
+	const BOOL colour = strncmp(name, "VfxU10Xh+Tcim", 13) == 0;
+	MTLRenderPipelineColorAttachmentDescriptor *c0 = [[descriptor colorAttachments] objectAtIndexedSubscript:0];
+	MTLVertexDescriptor *vertex = [descriptor vertexDescriptor];
+
+	if ((strncmp(name, "VfxU10Xh+Timg", 13) != 0 && !colour) || length < 18 || strcmp(name + length - 5, "_Iues") != 0 || strchr(plus, '_') != name + length - 5) return;
+	if (_colorWrites != 1 || [descriptor rasterSampleCount] > 1 || vertex == nil || [c0 writeMask] != 0xf || [descriptor isAlphaToCoverageEnabled]) return;
+	/* white over what is there, or in its place: both leave white */
+	if (!colour && [c0 isBlendingEnabled] && !([c0 rgbBlendOperation] == MTLBlendOperationAdd && [c0 alphaBlendOperation] == MTLBlendOperationAdd &&
+	    [c0 sourceRGBBlendFactor] == MTLBlendFactorOne && [c0 sourceAlphaBlendFactor] == MTLBlendFactorOne &&
+	    [c0 destinationRGBBlendFactor] == MTLBlendFactorOneMinusSourceAlpha && [c0 destinationAlphaBlendFactor] == MTLBlendFactorOneMinusSourceAlpha)) return;
+	MTLVertexAttributeDescriptor *uv = [[vertex attributes] objectAtIndexedSubscript:1];
+	if ([uv format] != MTLVertexFormatFloat2 || [uv bufferIndex] != 1 || [uv offset] > 40 || [[[vertex layouts] objectAtIndexedSubscript:1] stride] != 48) return;
+	arcturus_engine_program *p = arcturus_engine_program_new_bitcode_samples([vsAir bytes], [vsAir length], constants, count, colour ? color_fs_bc : white_fs_bc,
+										  colour ? sizeof(color_fs_bc) : sizeof(white_fs_bc),
+										  NULL, 0, NULL, 0, (unsigned)[c0 pixelFormat], 1);
+	if (p == NULL || !hm_set_vertex_descriptor(p, vertex)) {
+		hm_print("rounded: no white program for %s: %s\n", name, arcturus_engine_error());
+		if (p != NULL) arcturus_engine_program_free(p);
+		return;
+	}
+	if (colour) arcturus_engine_program_set_blend(p, [c0 isBlendingEnabled] ? 1 : 0, (unsigned)[c0 rgbBlendOperation], (unsigned)[c0 alphaBlendOperation], (unsigned)[c0 sourceRGBBlendFactor],
+						      (unsigned)[c0 destinationRGBBlendFactor], (unsigned)[c0 sourceAlphaBlendFactor], (unsigned)[c0 destinationAlphaBlendFactor], 0xf);
+	else arcturus_engine_program_set_blend(p, 0, 0, 0, 1, 0, 1, 0, 0xf);
+	_whiteUv = (unsigned)[uv offset];
+	_white = p;
+}
 
 - (void)dealloc
 {
+	for (id v in _specOld) arcturus_engine_program_free((arcturus_engine_program *)[v pointerValue]);
+	[_specOld release];
 	for (id v in [_specialised objectEnumerator]) {
 		if ([v isKindOfClass:[NSValue class]]) arcturus_engine_program_free((arcturus_engine_program *)[v pointerValue]);
 	}
 	[_specialised release];
 	[_fsAir release];
+	if (_white != NULL) arcturus_engine_program_free(_white);
+	if (_unblended != NULL) arcturus_engine_program_free(_unblended);
 	if (_program != NULL) {
 		arcturus_engine_program_free(_program);   /* a draw in flight keeps its own reference */
 	}
@@ -119,11 +211,14 @@ HM_REFUSES_OUT_LOUD
 	/* (Exclude iconservicesagent explicitly and non-window-server buffers above index 1 so RenderBox's uber_fragment buffer 6
 	 * never specialises into partial icons, while SpringBoard/Preferences/Control Center uber shaders do.) */
 	if (hm_spec_off() || arcturus_engine_program_stage_words(_program, 1) < hm_spec_words() || hm_spec_process_excluded()) return;
+	/* (the glass of a shape given by its distance -- the keyboard's, the notifications' -- takes its path by a buffer of 288 bytes; at
+	 * 256 another one was taken, which decides nothing, and it drew at 3936 words: 8.8 ms a frame for the keyboard's) */
+	const unsigned limit = strstr(arcturus_engine_program_name(_program), "glass_background_sdf") != NULL ? 512 : 256;
 	for (unsigned i = 0; i < arcturus_engine_program_resource_count(_program, 1); i++) {
 		unsigned kind, index, size;
 
 		if (arcturus_engine_program_resource(_program, 1, i, &kind, &index, &size) == 0 && kind == ARCTURUS_ENGINE_RESOURCE_CONSTANT_BUFFER &&
-		    size != 0 && size <= 256 && (_specBinding < 0 || (unsigned)index < (unsigned)_specBinding)) {
+		    size != 0 && size <= limit && (_specBinding < 0 || (unsigned)index < (unsigned)_specBinding)) {
 			_specBinding = (int)index;
 			_specLength = size;
 		}
@@ -145,8 +240,74 @@ HM_REFUSES_OUT_LOUD
 	const unsigned slot = _specFastNext++ % (sizeof(_specFast) / sizeof(_specFast[0]));
 	_specFast[slot].hash = hash;
 	_specFast[slot].prog = program;
-	_specFast[slot].len = (uint8_t)_specLength;
+	_specFast[slot].len = (uint16_t)_specLength;
 	memcpy(_specFast[slot].bytes, bytes, _specLength);
+}
+
+/*
+ * A content not seen before, in CHOSEN: whether one of its words shows itself to be no choice. The glass of Safari's bars has
+ * springs among the words that choose (0.9985, 1.0004, 1.0015 ...): every scroll of a page compiled 4 to 6 programs more, in the
+ * frame's own time, 24 000 of them on the disk. Such a word leaves the fold: the program reads it, and one program serves all its
+ * values. With _specLock held.
+ */
+- (BOOL)darwinNarrowBy:(const uint8_t *)chosen
+{
+	BOOL narrowed = NO;
+
+	for (unsigned w = 0; w < _specLength / 4 && w < 128; w++) {
+		uint32_t v, fold;
+		unsigned k = 0;
+
+		memcpy(&fold, _specFold + 4 * w, 4);
+		if (fold == 0) continue;
+		memcpy(&v, chosen + 4 * w, 4);
+		/* (an amount: a set of flags or a count read as a float is next to nothing, and a word of those always chooses) */
+		float amount;
+		memcpy(&amount, &v, 4);
+		amount = fabsf(amount);
+		/* (or one of its halves an amount of 16 bits, 6e-5 to 1024, and the other one too or nothing) */
+		const unsigned low = v & 0x7fff, high = v >> 16 & 0x7fff;
+		const BOOL halves = (low != 0 || high != 0) && (low == 0 || (low >= 0x400 && low < 0x6400)) && (high == 0 || (high >= 0x400 && high < 0x6400));
+		if (!(amount > 1e-5f && amount < 1e6f) && !halves) continue;
+		while (k < _specKinds[w] && _specSeen[w][k] != v) k++;
+		if (k < _specKinds[w]) continue;
+		if (k < HM_SPEC_KINDS) {
+			_specSeen[w][_specKinds[w]++] = v;
+			continue;
+		}
+		memset(_specFold + 4 * w, 0, 4);
+		narrowed = YES;
+		hm_print("specialise: %s: the word at %u is an animation's, not a choice: read by the program from now on\n",
+			 arcturus_engine_program_name(_program), 4 * w);
+	}
+	if (!narrowed) return NO;
+	/* (a key of before says 0 where a word has left: none of them may be found under the new choosing bytes) */
+	if (_specOld == nil) _specOld = [[NSMutableArray alloc] init];
+	for (id v in [_specialised objectEnumerator]) if ([v isKindOfClass:[NSValue class]]) [_specOld addObject:v];
+	[_specialised removeAllObjects];
+	memset(_specFast, 0, sizeof(_specFast));
+	__atomic_add_fetch(&_specGen, 1, __ATOMIC_RELEASE);
+	NSData *fold = [NSData dataWithBytes:_specFold length:_specLength];
+	[self retain];
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+		hm_fold_keep(hm_fold_key(_fsAir, _fsConstants, _fsConstantCount, _specBinding, _specLength), [fold bytes], _specLength);
+		[self release];
+	});
+	return YES;
+}
+
+/* the program P made for KEY when the choosing bytes were those of GEN: filed, unless they have become others; with _specLock held */
+- (BOOL)darwinFile:(arcturus_engine_program *)p key:(NSData *)key gen:(unsigned)gen
+{
+	if (gen != _specGen) {
+		if (p != NULL) {
+			if (_specOld == nil) _specOld = [[NSMutableArray alloc] init];
+			[_specOld addObject:[NSValue valueWithPointer:p]];
+		}
+		return NO;
+	}
+	[_specialised setObject:p != NULL ? (id)[NSValue valueWithPointer:p] : (id)@"refused" forKey:key];
+	return YES;
 }
 
 - (arcturus_engine_program *)darwinProgramFor:(arcturus_engine_buffer *const *)buffers offsets:(const uint64_t *)offsets count:(unsigned)count
@@ -156,6 +317,7 @@ HM_REFUSES_OUT_LOUD
 	static dispatch_once_t once;
 
 	if (_specBinding < 0) return _program;
+	if (_specLength == 288 && hm_live_int("sdfspec", 1) == 0) return _program;   /* (arcturus.live, to measure what it gives) */
 	if ((unsigned)_specBinding >= count || buffers[_specBinding] == NULL) return [self darwinSpecSaid:1], _program;
 	const uint8_t *bytes = (const uint8_t *)arcturus_engine_buffer_contents(buffers[_specBinding]);
 	const uint64_t length = arcturus_engine_buffer_length(buffers[_specBinding]), at = offsets[_specBinding];
@@ -177,10 +339,11 @@ HM_REFUSES_OUT_LOUD
 	/* (said before, by this process or on an earlier boot: hm_fold_known) */
 	const uint64_t foldKey = ask ? hm_fold_key(_fsAir, _fsConstants, _fsConstantCount, _specBinding, _specLength) : 0;
 	if (ask && !hm_boot_arg_set("metal_spec_whole=1")) {
-		uint8_t fold[256];
+		uint8_t fold[512];
 		if (hm_fold_known(foldKey, fold, _specLength)) {
 			pthread_mutex_lock(&_specLock);
 			memcpy(_specFold, fold, _specLength);
+			hm_narrow_fold(arcturus_engine_program_name(_program), _specFold, _specLength);
 			__atomic_store_n(&_specFoldKnown, YES, __ATOMIC_RELEASE);   /* (read without the lock below) */
 			pthread_mutex_unlock(&_specLock);
 			ask = NO;
@@ -189,7 +352,7 @@ HM_REFUSES_OUT_LOUD
 	if (ask) {
 		[self retain];
 		dispatch_async(compiling[__atomic_fetch_add(&turn, 1, __ATOMIC_RELAXED) % HM_SPEC_QUEUES], ^{
-			uint8_t fold[256];
+			uint8_t fold[512];
 			static int whole = -1;
 			if (whole < 0) whole = hm_boot_arg_set("metal_spec_whole=1");
 			int ok = !whole ? arcturus_engine_function_control_bytes([_fsAir bytes], [_fsAir length], _fsConstants, _fsConstantCount,
@@ -205,6 +368,7 @@ HM_REFUSES_OUT_LOUD
 			}
 			pthread_mutex_lock(&_specLock);
 			memcpy(_specFold, fold, _specLength);
+			hm_narrow_fold(arcturus_engine_program_name(_program), _specFold, _specLength);
 			__atomic_store_n(&_specFoldKnown, YES, __ATOMIC_RELEASE);
 			pthread_mutex_unlock(&_specLock);
 			if (ok == 0 && !whole) hm_fold_keep(foldKey, fold, _specLength);
@@ -212,7 +376,9 @@ HM_REFUSES_OUT_LOUD
 		});
 	}
 	if (!__atomic_load_n(&_specFoldKnown, __ATOMIC_ACQUIRE)) return [self darwinSpecSaid:2], _program;
-	uint8_t chosen[256];
+	uint8_t chosen[512];
+	const unsigned gen = __atomic_load_n(&_specGen, __ATOMIC_ACQUIRE);
+	NSData *foldNow = nil;
 	uint64_t fastHash = 0xcbf29ce484222325ull;
 	for (unsigned i = 0; i < _specLength; i++) {
 		const uint8_t v = _specFold[i] != 0 ? bytes[at + i] : 0;
@@ -224,6 +390,10 @@ HM_REFUSES_OUT_LOUD
 	unsigned why = 3;
 
 	pthread_mutex_lock(&_specLock);
+	if (gen != _specGen) {                          /* (narrowed by another thread as the bytes were read) */
+		pthread_mutex_unlock(&_specLock);
+		return [self darwinSpecSaid:3], _program;
+	}
 	if (_specLength <= sizeof(_specFast[0].bytes)) {
 		for (unsigned i = 0; i < 32; i++) {
 			if (_specFast[i].prog != NULL && _specFast[i].hash == fastHash && _specFast[i].len == _specLength &&
@@ -242,7 +412,12 @@ HM_REFUSES_OUT_LOUD
 		if ([have isKindOfClass:[NSValue class]]) {
 			found = (arcturus_engine_program *)[have pointerValue];
 			if (found != _program) [self darwinRemember:found bytes:chosen hash:fastHash];
+		} else if (have == nil && [self darwinNarrowBy:chosen]) {
+			[key release];
+			pthread_mutex_unlock(&_specLock);
+			return [self darwinProgramFor:buffers offsets:offsets count:count];
 		} else if (have == nil && [_specialised count] < HM_SPEC_MAX) {
+			foldNow = [NSData dataWithBytes:_specFold length:_specLength];
 			[_specialised setObject:[NSNull null] forKey:key];
 			start = YES;
 			unsigned fast = 0;
@@ -268,19 +443,18 @@ HM_REFUSES_OUT_LOUD
 
 		clock_gettime(CLOCK_MONOTONIC, &t0);
 		arcturus_engine_program *p = arcturus_engine_program_specialize_part(_program, [_fsAir bytes], [_fsAir length], _fsConstants,
-									      _fsConstantCount, (unsigned)_specBinding, [key bytes], _specFold,
+									      _fsConstantCount, (unsigned)_specBinding, [key bytes], [foldNow bytes],
 									      [key length]);
 		clock_gettime(CLOCK_MONOTONIC, &t1);
 		pthread_mutex_lock(&_specLock);
 		if (p != NULL) {
 			const uint64_t ns = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ull + (uint64_t)(t1.tv_nsec - t0.tv_nsec);
-			[_specialised setObject:[NSValue valueWithPointer:p] forKey:key];
-			[self darwinRemember:p bytes:chosen hash:fastHash];
+			if ([self darwinFile:p key:key gen:gen]) [self darwinRemember:p bytes:chosen hash:fastHash];
 			_specRecentNs[_specCompiled % 8] = (uint32_t)MIN(ns, (uint64_t)UINT32_MAX);
 			_specCompiled++;
 			_specCompileNs += ns;
 		} else {
-			[_specialised setObject:@"refused" forKey:key];   /* (drawn by the pipeline's own program from now on) */
+			[self darwinFile:NULL key:key gen:gen];   /* (drawn by the pipeline's own program from now on) */
 		}
 		pthread_mutex_unlock(&_specLock);
 		if (p == NULL) {
@@ -297,12 +471,11 @@ HM_REFUSES_OUT_LOUD
 		/* (one the stage cache holds, from this boot or an earlier one, taken here and now: no compile, a file read, the
 		 * frame not drawn by the uber shader meanwhile) */
 		arcturus_engine_program *p = arcturus_engine_program_specialize_cached(_program, [_fsAir bytes], [_fsAir length], _fsConstants,
-										 _fsConstantCount, (unsigned)_specBinding, [key bytes], _specFold,
+										 _fsConstantCount, (unsigned)_specBinding, [key bytes], [foldNow bytes],
 										 [key length]);
 		if (p != NULL) {
 			pthread_mutex_lock(&_specLock);
-			[_specialised setObject:[NSValue valueWithPointer:p] forKey:key];
-			[self darwinRemember:p bytes:chosen hash:fastHash];
+			if ([self darwinFile:p key:key gen:gen]) [self darwinRemember:p bytes:chosen hash:fastHash];
 			pthread_mutex_unlock(&_specLock);
 			[self darwinSpecSaid:0];
 			return p;
@@ -315,7 +488,7 @@ HM_REFUSES_OUT_LOUD
 
 			clock_gettime(CLOCK_MONOTONIC, &t0);
 			arcturus_engine_program *p = arcturus_engine_program_specialize_part(_program, [_fsAir bytes], [_fsAir length], _fsConstants,
-										      _fsConstantCount, (unsigned)_specBinding, [key bytes], _specFold,
+										      _fsConstantCount, (unsigned)_specBinding, [key bytes], [foldNow bytes],
 										      [key length]);
 			clock_gettime(CLOCK_MONOTONIC, &t1);
 			if (p == NULL) {
@@ -363,13 +536,12 @@ HM_REFUSES_OUT_LOUD
 			pthread_mutex_lock(&_specLock);
 			if (p != NULL) {
 				const uint64_t ns = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ull + (uint64_t)(t1.tv_nsec - t0.tv_nsec);
-				[_specialised setObject:[NSValue valueWithPointer:p] forKey:key];
-				[self darwinRemember:p bytes:[key bytes] hash:fastHash];
+				if ([self darwinFile:p key:key gen:gen]) [self darwinRemember:p bytes:[key bytes] hash:fastHash];
 				_specRecentNs[_specCompiled % 8] = (uint32_t)MIN(ns, (uint64_t)UINT32_MAX);
 				_specCompiled++;
 				_specCompileNs += ns;
 			} else {
-				[_specialised setObject:@"refused" forKey:key];
+				[self darwinFile:NULL key:key gen:gen];
 			}
 			pthread_mutex_unlock(&_specLock);
 			[self release];

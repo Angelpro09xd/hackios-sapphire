@@ -591,6 +591,166 @@ hm_refl_function(id function)
 	return kept;
 }
 
+/*
+ * What a [[stitchable]] function takes and returns: -[MTLFunction arguments] and -returnType. Metal asks MTLCompiler's
+ * service for them, through the device's own compiler, which this one has not got (plugin.h), and so listed none; CoreImage
+ * copies the types Metal lists over the ones it read in a kernel's text, and one list shorter than the other is a trap in
+ * it: every CIKernel made of text, the lock screen editor's colours (PhotosPosterProvider's ipt_*) among them. They are in
+ * the function's AIR whole, air.stitching_info, and are made here into Metal's own objects.
+ */
+#define HM_STITCH_VALUE 28   /* MTLArgumentType of what is given by value: past the last the SDK names in that row */
+
+@interface NSObject (ArcturusStitch)
+- (id)initWithDataType:(MTLDataType)type;
+- (id)initWithDataType:(MTLDataType)type textureType:(MTLTextureType)kind access:(NSUInteger)access isDepthTexture:(BOOL)depth;
+- (id)initWithElementType:(MTLDataType)type elementTypeDescription:(id)of access:(NSUInteger)access alignment:(NSUInteger)alignment
+		 dataSize:(NSUInteger)size elementIsIndirectArgumentBuffer:(BOOL)set isConstantBuffer:(BOOL)constant;
+- (id)initWithArrayLength:(NSUInteger)length elementType:(MTLDataType)type stride:(NSUInteger)stride pixelFormat:(NSUInteger)pf
+		  aluType:(NSUInteger)alu details:(id)of;
+- (id)initWithMembers:(id *)members count:(NSUInteger)count typeName:(NSString *)name;
+- (id)initWithName:(NSString *)name offset:(NSUInteger)offset dataType:(MTLDataType)type pixelFormat:(NSUInteger)pf aluType:(NSUInteger)alu
+	indirectArgumentIndex:(NSUInteger)index render_target:(NSUInteger)rt raster_order_group:(NSUInteger)group details:(id)of;
+- (id)initWithName:(NSString *)name type:(NSUInteger)type access:(NSUInteger)access index:(NSUInteger)index active:(BOOL)active
+       arrayLength:(NSUInteger)length typeDescription:(id)of;
+@end
+
+/* the type on LINES[*AT], *AT left past it and what it holds; WORD gets what a scalar is called ("float"), OUT its data type */
+static id
+hm_stitch_type(NSArray *lines, NSUInteger *at, char word[24], MTLDataType *out)
+{
+	NSArray *f = lines[(*at)++];
+	const NSUInteger depth = hm_refl_uint(f, 0), a = hm_refl_uint(f, 7), b = hm_refl_uint(f, 8);
+	const char *kind = [f[4] UTF8String];
+	NSMutableArray *members = [NSMutableArray array];
+	MTLDataType inner = MTLDataTypeNone, type = MTLDataTypeNone;
+	char of[24] = "", name[48];
+	id held = nil, made;
+
+	word[0] = 0;
+	while (*at < [lines count] && hm_refl_uint(lines[*at], 0) > depth) {
+		NSArray *m = lines[*at];
+		id t = hm_stitch_type(lines, at, of, &inner);
+
+		if ([m[1] isEqualToString:@"F"]) {
+			made = [[objc_getClass("MTLStructMemberInternal") alloc] initWithName:m[2] offset:hm_refl_uint(m, 3) dataType:inner
+				pixelFormat:0 aluType:0 indirectArgumentIndex:0 render_target:0 raster_order_group:0 details:t];
+			if (made != nil) [members addObject:made];
+			[made release];
+		} else {
+			held = t;
+		}
+	}
+	if (strcmp(kind, "struct") == 0) {
+		id __unsafe_unretained raw[[members count] + 1];
+
+		[members getObjects:raw range:NSMakeRange(0, [members count])];
+		*out = MTLDataTypeStruct;
+		return [[[objc_getClass("MTLStructTypeInternal") alloc] initWithMembers:raw count:[members count] typeName:f[9]] autorelease];
+	}
+	if (strcmp(kind, "pointer") == 0) {
+		*out = MTLDataTypePointer;
+		return [[[objc_getClass("MTLPointerTypeInternal") alloc] initWithElementType:inner elementTypeDescription:held access:MTLArgumentAccessReadOnly
+			alignment:hm_refl_uint(f, 6) dataSize:hm_refl_uint(f, 5) elementIsIndirectArgumentBuffer:NO isConstantBuffer:NO] autorelease];
+	}
+	if (strcmp(kind, "array") == 0) {
+		*out = MTLDataTypeArray;
+		return [[[objc_getClass("MTLArrayTypeInternal") alloc] initWithArrayLength:a elementType:inner stride:a ? hm_refl_uint(f, 5) / a : 0
+			pixelFormat:0 aluType:0 details:held] autorelease];
+	}
+	if (strncmp(kind, "texture", 7) == 0 || strncmp(kind, "depth", 5) == 0) {
+		DarwinReflTexture *t;
+		char *to = name;
+
+		/* ("texture_2d_array" of half, "sample": texture2d_array<half, sample>) */
+		for (const char *c = kind, *first = strchr(kind, '_'); *c != 0 && to < name + 24; c++) if (c != first) *to++ = *c;
+		snprintf(to, sizeof(name) - (size_t)(to - name), "<%s, %.10s>", of, [f[9] UTF8String]);
+		t = hm_refl_texture(name);
+		*out = MTLDataTypeTexture;
+		return [[[objc_getClass("MTLTextureReferenceTypeInternal") alloc] initWithDataType:t->_textureDataType textureType:t->_textureType
+			access:t->_access isDepthTexture:t->_depth] autorelease];
+	}
+	if (strcmp(kind, "sampler") == 0) {
+		type = MTLDataTypeSampler;
+	} else if (strcmp(kind, "vector") == 0) {
+		snprintf(name, sizeof(name), "%s%u", of, (unsigned)a);
+		type = hm_refl_number(name);
+	} else if (strcmp(kind, "matrix") == 0) {
+		snprintf(name, sizeof(name), "%s%ux%u", of, (unsigned)a, (unsigned)b);
+		type = hm_refl_number(name);
+	} else {
+		snprintf(word, 24, "%s", kind);
+		type = hm_refl_number(word);
+	}
+	*out = type;
+	return [[[objc_getClass("MTLTypeInternal") alloc] initWithDataType:type] autorelease];
+}
+
+static void
+hm_stitch_metadata(id function)
+{
+	static char key;
+	NSMutableArray *lines, *arguments;
+	NSData *air;
+	NSUInteger at = 0;
+	char *text;
+	int n;
+
+	@synchronized (function) {
+		if (objc_getAssociatedObject(function, &key) != nil) return;
+		objc_setAssociatedObject(function, &key, @YES, OBJC_ASSOCIATION_RETAIN);
+		air = ((NSData *(*)(id, SEL))objc_msgSend)(function, sel_getUid("bitcodeData"));
+		if (air == nil || (n = arcturus_engine_function_reflection([air bytes], [air length], NULL, 0)) < 0) {
+			hm_print("refused: what %s takes: %s; Metal lists nothing\n", [[function name] UTF8String],
+				 air == nil ? "it has no AIR" : arcturus_engine_error());
+			return;
+		}
+		text = malloc((size_t)n + 1);
+		arcturus_engine_function_reflection([air bytes], [air length], text, (size_t)n + 1);
+		lines = [NSMutableArray array];
+		arguments = [NSMutableArray array];
+		for (NSString *l in [[NSString stringWithUTF8String:text] componentsSeparatedByString:@"\n"]) {
+			NSArray *f = [l componentsSeparatedByString:@"\t"];
+
+			if ([f count] >= 10) [lines addObject:f];
+		}
+		free(text);
+		while (at < [lines count]) {
+			NSArray *f = lines[at];
+			MTLDataType type = MTLDataTypeNone;
+			char word[24];
+			id t = hm_stitch_type(lines, &at, word, &type), b;
+
+			if ([f[1] isEqualToString:@"R"]) {
+				((void (*)(id, SEL, id))objc_msgSend)(function, sel_getUid("setReturnType:"), t);
+				continue;
+			}
+			b = [[objc_getClass("MTLBindingInternal") alloc] initWithName:f[2]
+				type:type == MTLDataTypeTexture ? MTLArgumentTypeTexture : type == MTLDataTypeSampler ? MTLArgumentTypeSampler : HM_STITCH_VALUE
+				access:MTLArgumentAccessReadOnly index:[arguments count] active:YES arrayLength:1 typeDescription:t];
+			if (b != nil) [arguments addObject:b];
+			[b release];
+		}
+		((void (*)(id, SEL, id))objc_msgSend)(function, sel_getUid("setArguments:"), arguments);
+	}
+}
+
+/* Metal's own way kept for another device's functions */
+void
+hm_stitch_hook(void)
+{
+	SEL s = sel_getUid("initializeStitchableFunctionMetadata");
+	Method m = class_getInstanceMethod(objc_getClass("_MTLFunctionInternal"), s);
+	void (*original)(id, SEL) = m != NULL ? (void (*)(id, SEL))method_getImplementation(m) : NULL;
+
+	if (m == NULL) {
+		return;
+	}
+	method_setImplementation(m, imp_implementationWithBlock(^(id self) {
+		if ([[(id<MTLFunction>)self device] isKindOfClass:[ArcturusDevice class]]) hm_stitch_metadata(self);
+		else original(self, s);
+	}));
+}
+
 MTLRenderPipelineReflection *
 hm_refl_render(MTLRenderPipelineDescriptor *descriptor)
 {

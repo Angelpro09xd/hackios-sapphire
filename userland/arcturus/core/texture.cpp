@@ -428,6 +428,9 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
         }
         fd_dev_id id{};
         id.chip_id = target().chip;
+#if defined(ARCTURUS_CHIP_A610)
+        id.gpu_id = 610;
+#endif
         const struct ::fd_dev_info* dev = ::fd_dev_info_raw(&id);
         fdl_layout l{};
         l.ubwc = true;
@@ -877,6 +880,13 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
         {0x4c303066u, 4},   // 'L00f': one float
         {0x32433068u, 4},   // '2C0h': two halves
         {0x32433066u, 8},   // '2C0f': two floats
+        {0x31433068u, 2},   // '1C0h': one half, as CoreImage makes its own (the wallpaper editor's light map and guide)
+        {0x31433038u, 1},   // '1C08': one byte
+        {0x31433136u, 2},   // '1C16': one of 16 bits
+        {0x31433066u, 4},   // '1C0f': one float
+        {0x32433038u, 2},   // '2C08': two bytes
+        {0x32433136u, 4},   // '2C16': two of 16 bits
+        {0x4c303136u, 2},   // 'L016': one of 16 bits
         {0x52476841u, 8},   // 'RGhA': four halves
         {0x26526841u, 8},   // '&RhA': four halves (compressed on Apple's GPUs), as 'RGhA' here: WidgetRenderer's 352x352
                             // widgets, 8 bytes a pixel in their rows -- refused, they were asked for again and again
@@ -909,6 +919,51 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
     while (pitchAlign < log2u(info->bytesPerPixel) && s.rowBytes % (64u << (pitchAlign + 1)) == 0) pitchAlign++;
     kept.wrapped = true;
     return adopt(new Texture(std::move(buffer), desc, info, s.rowBytes, s.offset, pitchAlign, surfaceId));
+}
+
+std::shared_ptr<Texture> Texture::wrapSurfaceTiled(Gpu& gpu, uint32_t surfaceId, const TextureDesc& desc, uint64_t* as, std::string* why) {
+#ifdef ARCTURUS_ENGINE_ADRENO
+    const FormatInfo* info = formatInfo(desc.format);
+    SurfaceInfo s;
+    if (desc.format != PixelFormat::kBGRA8Unorm || desc.type != TextureType::k2D || desc.mipLevels != 1 || desc.samples != 1 ||
+        (desc.usage & kTextureUsageWrite) != 0) {
+        refuse(why, "a tiled texture over an IOSurface: one level of 2D, single-sampled BGRA8Unorm no kernel stores into is what is served");
+        return nullptr;
+    }
+    std::shared_ptr<Buffer> buffer = surfaceBuffer(gpu, surfaceId, &s, why);
+    if (buffer == nullptr) return nullptr;
+    fd_dev_id id{};
+    id.chip_id = target().chip;
+#if defined(ARCTURUS_CHIP_A610)
+    id.gpu_id = 610;
+#endif
+    const struct ::fd_dev_info* dev = ::fd_dev_info_raw(&id);
+    fdl_layout l{};
+    l.ubwc = true;
+    l.tile_mode = a6xx::TILE6_3;
+    if (s.planes > 1 || s.offset != 0 || desc.width != s.width || desc.height != s.height || dev == nullptr ||
+        !fdl6_layout(&l, dev, PIPE_FORMAT_R8G8B8A8_UNORM, 1, desc.width, desc.height, 1, 1, 1, false, false, true, nullptr) || !l.ubwc || l.size > s.size ||
+        fdl_ubwc_offset(&l, 0, 0) != 0) {
+        refuse(why, "IOSurface " + n(surfaceId) + " of " + n(s.size) + " bytes does not hold its compressed layout of " + n(l.size));
+        forgetSurfaceBuffer(&gpu, buffer);
+        return nullptr;
+    }
+    uint32_t bw = 0, bh = 0;
+    fdl6_get_ubwc_blockwidth(&l, &bw, &bh);
+    auto log2ceil = [](uint32_t v) { uint32_t r = 0; while ((1u << r) < v) r++; return r; };
+    Texture* t = new Texture(std::move(buffer), desc, info, fdl_pitch(&l, 0), fdl_surface_offset(&l, 0, 0), l.pitchalign - 6, surfaceId);
+    t->ubwc_ = true;
+    t->ubwcOffset_ = 0;
+    t->ubwcPitch_ = fdl_ubwc_pitch(&l, 0);
+    t->ubwcLayerSize_ = l.ubwc_layer_size;
+    t->ubwcLogW_ = log2ceil((desc.width + bw - 1) / bw);
+    t->ubwcLogH_ = log2ceil((desc.height + bh - 1) / bh);
+    *as = uint64_t(fdl_surface_offset(&l, 0, 0)) | uint64_t(fdl_pitch(&l, 0)) << 24 | uint64_t(fdl_ubwc_pitch(&l, 0)) << 40;
+    return adopt(t);
+#else
+    refuse(why, "a compressed texture: the UBWC layout is Mesa's, and this build has none");
+    return nullptr;
+#endif
 }
 
 // One plane of a surface of several, as a texture of a plain colour format whose pixel is the plane's element (or a

@@ -32,14 +32,34 @@ void State::reserve(size_t count) {
     slot_ = slot;
 }
 
-static uint32_t groupOf(uint32_t reg, bool oneProgram) {
-    if (registers::programRegister(reg)) return oneProgram ? 1 : 0;
-    if (reg >= 0xa800 && reg < 0xc000) return 1;
-    if (reg >= 0x8000 && reg < 0x8800) return 2;
-    if (reg >= 0x8800 && reg < 0x9000) return 3;
-    if (reg >= 0x9000 && reg < 0x9800) return 4;
-    if (reg >= 0x9800 && reg < 0xa800) return 5;
-    return 6;
+// The group of each page of 64 registers, and which of the page's are the program's (every bound below is a page's)
+struct Pages {
+    uint8_t group[Held::kRegisters / 64];
+    uint64_t program[Held::kRegisters / 64];
+    Pages() {
+        for (uint32_t page = 0; page < Held::kRegisters / 64; page++) {
+            const uint32_t reg = page * 64;
+            group[page] = reg >= 0xa800 && reg < 0xc000 ? 1 : reg >= 0x8000 && reg < 0x8800 ? 2 : reg >= 0x8800 && reg < 0x9000 ? 3 :
+                          reg >= 0x9000 && reg < 0x9800 ? 4 : reg >= 0x9800 && reg < 0xa800 ? 5 : 6;
+            program[page] = 0;
+            for (uint32_t k = 0; k < 64; k++) program[page] |= uint64_t(registers::programRegister(reg + k)) << k;
+        }
+    }
+};
+static const Pages kPagesOf;
+
+static inline uint32_t groupOf(uint32_t reg, bool oneProgram) {
+    if (reg >= Held::kRegisters) return registers::programRegister(reg) ? (oneProgram ? 1 : 0) : 6;
+    if (kPagesOf.program[reg / 64] >> (reg % 64) & 1) return oneProgram ? 1 : 0;
+    return kPagesOf.group[reg / 64];
+}
+
+// Those of a page's registers BITS that are GROUP's
+static inline uint64_t ofGroup(uint32_t page, uint64_t bits, uint32_t group, bool oneProgram) {
+    const uint64_t program = kPagesOf.program[page];
+    uint64_t mine = kPagesOf.group[page] == group ? bits & ~program : 0;
+    if (group == (oneProgram ? 1u : 0u)) mine |= bits & program;
+    return mine;
 }
 
 // REG holds VALUE from now on, and this draw wrote it (WROTE: a bit for each register of HELD's pages); false when there is
@@ -75,7 +95,9 @@ static bool changesNothing(const Groups& g, uint32_t reg, const uint32_t* values
 Done appendCpp(pm4::Stream& to, const pm4::Stream& from, Groups& g, uint32_t* slots, size_t slot, const Place& place, const How& how) {
     const bool oneProgram = (how.is & How::kOneProgram) != 0;
     Done done;
-    pm4::Stream own[kGroups];
+    // (kept from draw to draw: some hundred draws a frame, each with seven streams made and freed, was a good part of them)
+    static thread_local pm4::Stream own[kGroups], content;
+    for (pm4::Stream& o : own) o.clear();
     uint64_t wrote[Held::kPages] = {};
     auto slotOf = [&](uint32_t group, bool second) { return slots + (group * kSlotsOfGroup + 1 + second) * slot; };
     // the groups the draw changes set, before it
@@ -112,25 +134,18 @@ Done appendCpp(pm4::Stream& to, const pm4::Stream& from, Groups& g, uint32_t* sl
             if (own[group].size() == 0 && (g.set & bit)) continue;
             // the registers of the group this draw left out, as the pass last had them -- only the last group set before a
             // drawn draw is run, so it holds all of them --, then the draw's own words
-            pm4::Stream content;
-            uint32_t first = 0, count = 0;
-            std::vector<uint32_t> values;
-            auto flush = [&] {
-                if (count != 0) content.registers(first, values.data(), count);
-                values.clear();
-                count = 0;
-            };
+            content.clear();
             for (uint32_t i = 0; i < g.held.pages; i++) {
                 const uint32_t page = g.order[i], at = g.held.page[page] - 1u;
-                for (uint32_t k = 0; k < 64; k++) {
-                    const uint32_t reg = page * 64 + k;
-                    if (((g.held.written[at] & ~wrote[at]) >> k & 1) == 0 || groupOf(reg, oneProgram) != group) continue;
-                    if (count != 0 && first + count != reg) flush();
-                    if (count++ == 0) first = reg;
-                    values.push_back(g.held.value[at][k]);
+                for (uint64_t left = ofGroup(page, g.held.written[at] & ~wrote[at], group, oneProgram); left != 0;) {
+                    const uint32_t k = uint32_t(__builtin_ctzll(left));
+                    const uint64_t past = ~(left >> k);
+                    const uint32_t n = past == 0 ? 64 : uint32_t(__builtin_ctzll(past));
+                    content.registers(page * 64 + k, &g.held.value[at][k], n);
+                    if (k + n >= 64) break;
+                    left &= ~0ull << (k + n);
                 }
             }
-            flush();
             content.appendWords(own[group].words());
             const std::vector<uint32_t>& c = content.words();
             if (c.empty()) continue;

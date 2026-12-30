@@ -1537,6 +1537,91 @@ reflect_members(const struct air_md *sti, uint64_t id_base, struct reflect_out *
    }
 }
 
+/* A type out of air.stitching_info -- !{!"air.KIND_type", size, align, attributes, ...} -- as one line and, under it, a
+ * line for each type it holds: DEPTH ROLE NAME OFFSET KIND SIZE ALIGN A B TYPENAME, tabs between. ROLE is R for what the
+ * function returns, P an argument, F a structure's member, E what a vector, matrix, array, pointer or texture is of; A and
+ * B are a vector's width, a matrix's columns and rows, an array's length. */
+static void
+stitch_type(const struct air_md *t, struct reflect_out *o, unsigned depth, char role, const char *name, uint64_t offset)
+{
+   const char *kind = t && t->kind == AIR_MD_NODE ? md_str(t, 0) : NULL;
+   uint64_t size = 0, align = 0, a = 0, b = 0;
+   char word[48] = "";
+   size_t n;
+
+   if (!kind || depth > 6 || strncmp(kind, "air.", 4))
+      return;
+   snprintf(word, sizeof(word), "%s", kind + 4);
+   if ((n = strlen(word)) > 5 && !strcmp(word + n - 5, "_type"))
+      word[n - 5] = 0;
+   md_int(t, 1, &size);
+   md_int(t, 2, &align);
+   bool record = !strcmp(word, "struct");
+   md_int(t, 5, &a);
+   md_int(t, 6, &b);
+   reflect_append(&o->text, &o->len, &o->cap, o->mem, "%u\t%c\t%s\t%llu\t%s\t%llu\t%llu\t%llu\t%llu\t%s\n", depth, role,
+                  reflect_str(name), (unsigned long long)offset, word, (unsigned long long)size,
+                  (unsigned long long)align, (unsigned long long)a, (unsigned long long)b,
+                  reflect_str(record ? md_str(t, 4) : md_str(t, 5)));
+   if (!record) {
+      stitch_type(t->num_ops > 4 ? t->ops[4] : NULL, o, depth + 1, 'E', NULL, 0);
+      return;
+   }
+   const struct air_md *fields = t->num_ops > 5 ? t->ops[5] : NULL;
+   for (unsigned i = 0; fields && fields->kind == AIR_MD_NODE && i < fields->num_ops; i++) {
+      const struct air_md *f = fields->ops[i];
+      uint64_t at = 0;
+      if (!f || f->kind != AIR_MD_NODE || f->num_ops < 5)
+         continue;
+      md_int(f, 1, &at);
+      stitch_type(f->ops[3], o, depth + 1, 'F', md_str(f, 4), at);
+   }
+}
+
+/* What a [[stitchable]] function returns and takes, as its source has them (air.visible's own list has a structure in
+ * pieces, air.stitching_info has it whole). Returns the number of arguments, -1 for a module that has none such. */
+int
+air_module_stitch_reflection(void *mem_ctx, const void *bitcode, size_t size, const char **out, const char **error)
+{
+   void *ctx = ralloc_context(mem_ctx);
+   struct air_module *m = air_module_read(ctx, bitcode, size, error);
+   const struct air_named_md *v = m ? named_md(m, "air.visible") : NULL;
+   const struct air_md *entry = v && v->num_ops >= 1 ? v->ops[0] : NULL, *info = NULL;
+   int count = 0;
+
+   for (unsigned i = 1; entry && entry->kind == AIR_MD_NODE && i < entry->num_ops; i++) {
+      const struct air_md *n = entry->ops[i];
+      const char *k = n && n->kind == AIR_MD_NODE ? md_str(n, 0) : NULL;
+      if (k && !strcmp(k, "air.stitching_info"))
+         info = n;
+   }
+   if (!info) {
+      if (m && error)
+         *error = "no air.stitching_info in the module";
+      ralloc_free(ctx);
+      return -1;
+   }
+   struct reflect_out o = { .len = 0, .cap = 256, .mem = mem_ctx };
+   o.text = ralloc_size(mem_ctx, o.cap);
+   o.text[0] = 0;
+   for (unsigned i = 1; i < info->num_ops; i++) {
+      const struct air_md *n = info->ops[i];
+      const char *k = n && n->kind == AIR_MD_NODE ? md_str(n, 0) : NULL;
+      if (!k || n->num_ops < 2)
+         continue;
+      if (!strcmp(k, "air.stitching_type")) {
+         stitch_type(n->ops[1], &o, 0, 'R', NULL, 0);
+      } else if (!strcmp(k, "air.stitching_argument")) {
+         const struct air_md *t = n->ops[1];
+         stitch_type(t && t->kind == AIR_MD_NODE && t->num_ops > 1 ? t->ops[1] : NULL, &o, 0, 'P', md_str(n, 2), 0);
+         count++;
+      }
+   }
+   *out = o.text;
+   ralloc_free(ctx);
+   return count;
+}
+
 int
 air_module_reflection(void *mem_ctx, const void *bitcode, size_t size, const char **out,
                       const char **error)

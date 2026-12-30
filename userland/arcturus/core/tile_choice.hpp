@@ -14,6 +14,7 @@
 namespace arcturus::engine::tile_choice {
 
 constexpr double kHeavyUs = 2000;        // in memory, on average: heavy enough for tiles to be tried
+constexpr double kDemoteUs = 700;        // in tiles, on average: worth trying in memory
 constexpr uint32_t kRetryEvery = 32;     // times, and the dearer way is tried again
 
 // a pass as it opens, and its like
@@ -89,6 +90,11 @@ bool tilesCpp(const Pass& p, uint32_t weight);
 uint64_t likeKeyCpp(uint64_t kind, uint32_t ordinal, uint32_t weight);
 // Whether the times say tiles, whatever it weighs; now and then the other way is tried again, what a pass costs drifting
 bool verdictCpp(Times& t);
+// The other way about: whether they say memory, of a pass its weight puts in tiles. Tiles have been timed first; memory is
+// tried now and then only for a pass worth it, and seldom again where it was much the dearer (on sapphire, its memory's
+// clock voted for: the Control Center's passes of 100 to 125 draws 6.5 and 10.6 ms in memory against 7.4 and 12.0 in tiles,
+// the notification centre's the other way by a quarter)
+bool demotesCpp(Times& t);
 // ...the same with no bar to go by, the times alone (CommandBuffer::setGmemTuned without setGmemMinDraws)
 bool prefersTilesCpp(Times& t);
 void timedCpp(Times& t, bool tiles, double us);
@@ -123,6 +129,7 @@ inline Way way(const Pass& p) { return ARCTURUS_TILE_CHOICE(way)(p); }
 inline bool tiles(const Pass& p, uint32_t weight) { return ARCTURUS_TILE_CHOICE(tiles)(p, weight); }
 inline uint64_t likeKey(uint64_t kind, uint32_t ordinal, uint32_t weight) { return ARCTURUS_TILE_CHOICE(likeKey)(kind, ordinal, weight); }
 inline bool verdict(Times& t) { return ARCTURUS_TILE_CHOICE(verdict)(t); }
+inline bool demotes(Times& t) { return demotesCpp(t); }
 inline bool prefersTiles(Times& t) { return ARCTURUS_TILE_CHOICE(prefersTiles)(t); }
 inline void timed(Times& t, bool inTiles, double us) { ARCTURUS_TILE_CHOICE(timed)(t, inTiles, us); }
 inline void weighed(Peak& p, uint32_t weight) { ARCTURUS_TILE_CHOICE(weighed)(p, weight); }

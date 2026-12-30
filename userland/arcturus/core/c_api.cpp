@@ -939,6 +939,17 @@ arcturus_engine_texture* arcturus_engine_texture_new_iosurface(arcturus_engine_d
     return textureOverSurface(d, surfaceId, plane, pixelFormat, width, height, usage, nullptr);
 }
 
+arcturus_engine_texture* arcturus_engine_texture_new_iosurface_tiled(arcturus_engine_device* d, unsigned surfaceId, unsigned width, unsigned height, unsigned usage,
+                                                               uint64_t* as) {
+    TextureDesc desc;
+    desc.format = PixelFormat::kBGRA8Unorm;
+    desc.width = width;
+    desc.height = height;
+    desc.usage = usage;
+    std::string why;
+    return handOut(Texture::wrapSurfaceTiled(*d->gpu, surfaceId, desc, as, &why), why);
+}
+
 arcturus_engine_texture* arcturus_engine_texture_new_iosurface2(arcturus_engine_device* d, unsigned surfaceId, unsigned plane, unsigned pixelFormat, unsigned width,
                                                           unsigned height, unsigned usage, uint64_t chromaOffset, unsigned chromaRowBytes) {
     const Texture::SurfacePlane chroma{chromaOffset, chromaRowBytes};
@@ -1523,14 +1534,15 @@ void arcturus_engine_cb_set_profile(arcturus_engine_cb* cb, int on) {
 
 int arcturus_engine_cb_pass_time(arcturus_engine_cb* cb, unsigned i, unsigned* kind, unsigned* width, unsigned* height, unsigned* draws, double* us) {
     syncOne(cb);
-    const std::vector<CommandBuffer::PassTime> t = cb->cb->passTimes();
-    if (i >= t.size()) return i == 0 ? 0 : -1;
-    if (kind) *kind = t[i].kind;
-    if (width) *width = t[i].width;
-    if (height) *height = t[i].height;
-    if (draws) *draws = t[i].draws;
-    if (us) *us = t[i].us;
-    return int(t.size());
+    CommandBuffer::PassTime t{};
+    const size_t n = cb->cb->passTime(i, t);
+    if (i >= n) return i == 0 ? 0 : -1;
+    if (kind) *kind = t.kind;
+    if (width) *width = t.width;
+    if (height) *height = t.height;
+    if (draws) *draws = t.draws;
+    if (us) *us = t.us;
+    return int(n);
 }
 
 void arcturus_engine_cb_counts(arcturus_engine_cb* cb, unsigned* passes, unsigned* draws, unsigned* dispatches, unsigned* copies, unsigned* clears) {
@@ -1565,6 +1577,32 @@ void arcturus_engine_cb_set_gmem_tuned(arcturus_engine_cb* cb, int on) {
 void arcturus_engine_cb_set_covers(arcturus_engine_cb* cb) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb] { cb->cb->setCovers(); });
     cb->cb->setCovers();
+}
+
+void arcturus_engine_cb_set_box(arcturus_engine_cb* cb, const float edges[4]) {
+    const std::array<float, 4> e{edges[0], edges[1], edges[2], edges[3]};
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, e] { cb->cb->setBox(e.data()); });
+    cb->cb->setBox(e.data());
+}
+
+void arcturus_engine_cb_set_drops_last(arcturus_engine_cb* cb) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb] { cb->cb->setDropsLast(); });
+    cb->cb->setDropsLast();
+}
+
+void arcturus_engine_cb_set_drops_box(arcturus_engine_cb* cb, const float edges[4]) {
+    const std::array<float, 4> e{edges[0], edges[1], edges[2], edges[3]};
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, e] { cb->cb->setDropsBox(e.data()); });
+    cb->cb->setDropsBox(e.data());
+}
+
+arcturus_engine_program* arcturus_engine_program_new_unblended(arcturus_engine_program* p, unsigned index) {
+    if (p == nullptr || index >= kMaxColorOutputs) return nullptr;
+    auto* r = new arcturus_engine_program;
+    r->program = std::make_shared<CompiledProgram>(*p->program);
+    r->color = p->color;
+    (index == 0 ? r->program->program.blend : r->program->program.moreBlend[index - 1]).enabled = false;
+    return r;
 }
 
 unsigned arcturus_engine_cb_hidden_draws(arcturus_engine_cb* cb) { return cb->cb->hiddenDraws(); }

@@ -38,7 +38,7 @@ hm_vertex_descriptor_fetch(MTLVertexDescriptor *vd)
 
 /* The descriptor's attributes and layouts, Metal's numbers straight through (arcturus_engine.h): every slot, described or
  * not, so that a pipeline state made from a reused descriptor carries no stale attribute. NO with the core's sentence. */
-static BOOL
+BOOL
 hm_set_vertex_descriptor(arcturus_engine_program *program, MTLVertexDescriptor *vd)
 {
 	for (unsigned i = 0; i < HM_MAX_VERTEX_ATTRIBUTES; i++) {
@@ -451,6 +451,16 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 		program = arcturus_engine_program_new_bitcode_samples([vsAir bytes], [vsAir length], vsConstants, vsCount,
 								   fsAir != nil ? [fsAir bytes] : NULL, fsAir != nil ? [fsAir length] : 0, fsConstants,
 								   fsCount, linked, linkedCount, format, (unsigned)hm_target_samples([descriptor rasterSampleCount]));
+		/* (arcturus.live's air=WORD: the fragment module of each program made whose name has WORD, kept in /private/var/tmp) */
+		{
+			char word[64];
+			if (program != NULL && fsAir != nil && hm_live_value("air", word, sizeof(word)) && strstr(arcturus_engine_program_name(program), word) != NULL) {
+				char path[256];
+				snprintf(path, sizeof(path), "/private/var/tmp/air-%s.air", arcturus_engine_program_name(program));
+				FILE *f = fopen(path, "w");
+				if (f != NULL) { fwrite([fsAir bytes], 1, [fsAir length], f); fclose(f); }
+			}
+		}
 		if (program != NULL) {
 			hm_dump_function("vs", vs, "metal_dump=fn", vsConstants, vsCount);
 			if (fs != nil) hm_dump_function("fs", fs, "metal_dump=fn", fsConstants, fsCount);
@@ -567,6 +577,10 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 		arcturus_engine_constant fc[64];
 		unsigned count = fs != nil ? hm_function_constants(fs, fc, 64) : 0;
 
+		if (state != nil && fsAir != nil) {
+			arcturus_engine_constant vc[64];
+			[state darwinMakeWhite:vsAir constants:vc count:hm_function_constants(vs, vc, 64) descriptor:descriptor];
+		}
 		if (state != nil && fsAir != nil) [state darwinKeepFragment:fsAir constants:fc count:count];
 		return state;
 	}

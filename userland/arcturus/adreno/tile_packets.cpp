@@ -5,6 +5,8 @@
 #include "adreno/tile_packets.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 
 #include "adreno/a6xx.hpp"
 #include "adreno/packets.hpp"
@@ -41,6 +43,12 @@ void blit(pm4::Stream& stream, const Blit& b, a6xx_blit_event_type type) {
 }  // namespace
 
 void writeCpp(pm4::Stream& stream, const Tiles& t) {
+    constexpr uint32_t tried = 0;   // (a bisect of the phone's, off)
+    const uint32_t stageNow = (tried >> 16) & 15 ? (tried >> 16) & 15 : t.stage;
+    auto groupsOff = [&] {
+        const uint32_t off[3] = {setDrawState0(0, CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS, 0), 0, 0};
+        stream.packet(CP_SET_DRAW_STATE, off, 3);
+    };
     auto is = [&](uint32_t bit) { return (t.is & bit) != 0; };
     // the colour cache out of the tiles' way (it is not pipelined: after a WFI, as the sysmem value is written)
     stream.waitForIdle();
@@ -98,7 +106,7 @@ void writeCpp(pm4::Stream& stream, const Tiles& t) {
         reg(stream, REG_A6XX_RB_WINDOW_OFFSET, regXY(0, 0));
         reg(stream, REG_A6XX_SP_TP_WINDOW_OFFSET, regXY(0, 0));
         if (is(Tiles::kResetControl)) reg(stream, REG_A6XX_SP_FS_CTRL_REG0, 0);
-        for (size_t i = 0; t.stage != 1 && i < t.bodies.count; i++) stream.indirect(t.bodies.at[i].at, t.bodies.at[i].words);
+        for (size_t i = 0; stageNow != 1 && i < t.bodies.count; i++) stream.indirect(t.bodies.at[i].at, t.bodies.at[i].words);
         event(stream, UNK_2D);
         // the VSC wrote through the UCHE and the command processor reads the streams uncached: flushed and waited for
         stream.waitForIdle();
@@ -125,11 +133,11 @@ void writeCpp(pm4::Stream& stream, const Tiles& t) {
             stream.packet(CP_REG_TO_MEM, w, 3);
         }
     }
-    const bool streams = vsc != 0 && (t.stage == 0 || t.stage >= 3);
+    const bool streams = vsc != 0 && (stageNow == 0 || stageNow >= 3);
     // Turnip's conditional loads and stores (tu_render_pass_cond_config): where the binning pass found no primitive the
     // tile is left as memory has it -- no load, no store. Not an attachment's the tiles clear (a Clear is no primitive:
     // its tiles must be stored), nor a resolve (stored whatever the draws): Blit::always.
-    const bool conditional = streams && t.stage == 0 && is(Tiles::kConditional);
+    const bool conditional = streams && stageNow == 0 && is(Tiles::kConditional);
     static thread_local pm4::Stream some;
     auto blits = [&](const Span<Blit>& all, a6xx_blit_event_type type) {
         for (size_t i = 0; i < all.count; i++) {
@@ -143,7 +151,7 @@ void writeCpp(pm4::Stream& stream, const Tiles& t) {
         }
     };
     for (uint32_t n = 0; n < t.cols * t.rows; n++) {
-        const uint32_t place = t.stage == 8 ? t.cols * t.rows - 1 - n : n;   // (the bisect's: the tiles last to first)
+        const uint32_t place = stageNow == 8 ? t.cols * t.rows - 1 - n : n;   // (the bisect's: the tiles last to first)
         const uint32_t tx = place % t.cols, ty = place / t.cols;
         const uint32_t x1 = t.x0 + tx * t.binW, y1 = t.y0 + ty * t.binH;
         const uint32_t from = regXY(x1, y1), to = regXY(x1 + t.binW - 1, y1 + t.binH - 1);
@@ -162,6 +170,8 @@ void writeCpp(pm4::Stream& stream, const Tiles& t) {
         reg(stream, REG_A6XX_RB_WINDOW_OFFSET2, from);
         reg(stream, REG_A6XX_SP_WINDOW_OFFSET, from);
         reg(stream, REG_A6XX_SP_TP_WINDOW_OFFSET, from);
+        if ((tried & 1) || ((tried & 8) && n == 0)) groupsOff();
+        if (tried & 4) stream.waitForIdle(), stream.waitForMe();
         if (streams) {
             // this tile's streams: its pipe's, and its place in the pipe (fd6_emit_tile_prep)
             const uint32_t pipe = (ty / tppY) * pipesX + tx / tppX;
@@ -174,18 +184,18 @@ void writeCpp(pm4::Stream& stream, const Tiles& t) {
             // (by offsets from the VSC registers the binning pass set, as turnip on A6XX; fd6's CP_SET_BIN_DATA5 with the
             // addresses works as well, stage 7, once RM6_BIN_END_OF_DRAWS lets each tile's streams go)
             const uint32_t w[4] = {cpSetBinData5_0(pw * ph, slot), pipe * kVscDrawPitch, pipe * 4, pipe * kVscPrimPitch};
-            if (t.stage == 7) {
+            if (stageNow == 7) {
                 const uint64_t d = drawStrm + uint64_t(pipe) * kVscDrawPitch, z = drawSizes + pipe * 4ull, q = primStrm + uint64_t(pipe) * kVscPrimPitch;
                 const uint32_t a[7] = {w[0], uint32_t(d), uint32_t(d >> 32), uint32_t(z), uint32_t(z >> 32), uint32_t(q), uint32_t(q >> 32)};
                 stream.packet(CP_SET_BIN_DATA5, a, 7);
-            } else if (t.stage != 6) {
+            } else if (stageNow != 6) {
                 stream.packet(CP_SET_BIN_DATA5_OFFSET, w, 4);
             }
             // the tile's bit of what the binning pass left in its pipe's VSC_STATE, as the predicate of the conditional
             // loads and stores below (tu6_emit_tile_select's tu6_emit_cond_for_load_stores, after the CP_WAIT_FOR_ME above)
             if (conditional) command1(stream, CP_REG_TEST, cpRegTest0(REG_A6XX_VSC_STATE_REG(pipe), slot, true));
-            command1(stream, CP_SET_VISIBILITY_OVERRIDE, t.stage == 5 ? 1 : 0);
-            if (t.stage != 4) command1(stream, CP_SKIP_IB2_ENABLE_GLOBAL, 1);   // (fd6_emit_tile_prep's, with a binning pass)
+            command1(stream, CP_SET_VISIBILITY_OVERRIDE, stageNow == 5 ? 1 : 0);
+            if (stageNow != 4 && !(tried & 2)) command1(stream, CP_SKIP_IB2_ENABLE_GLOBAL, 1);   // (fd6_emit_tile_prep's, with a binning pass)
             crumb(0x200 + place);
         } else {
             command1(stream, CP_SET_VISIBILITY_OVERRIDE, 1);
@@ -202,6 +212,11 @@ void writeCpp(pm4::Stream& stream, const Tiles& t) {
             reg(stream, REG_A6XX_RB_UNKNOWN_88D0, 0);
             regs(stream, REG_A6XX_RB_BLIT_CLEAR_COLOR_DW0, {c.value[0], c.value[1], c.value[2], c.value[3]});
             event(stream, BLIT);
+        }
+        if (is(Tiles::kFetch) && (tried & (64 | 128 | 256)) && t.loads.count + t.clears.count != 0) {
+            if (tried & 128) eventTimestamp(stream, PC_CCU_RESOLVE_TS, t.table + render::kTableBlitFlushAt, 0x5a, false);
+            if (tried & 256) eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, t.table + render::kTableBlitFlushAt, 0x5a, false);
+            stream.waitForIdle();
         }
         // A framebuffer fetch reads GMEM through the texture caches, which still hold what the last tile's fetches
         // read at the same GMEM addresses (probe "GMEM: framebuffer fetch": 9221 pixels of 24 tiles from the tile
@@ -223,7 +238,7 @@ void writeCpp(pm4::Stream& stream, const Tiles& t) {
         // The command processor queues each tile's streams and lets one go only at this marker (tu6_render_tile's,
         // under hw binning): without it the third tile's CP_SET_BIN_DATA5 found the queue full and its draws hung
         // in PC, in whichever order the tiles ran (probe --bin-trace)
-        if (streams && t.stage != 9) command1(stream, CP_SET_MARKER, setMarker0(RM6_BIN_END_OF_DRAWS) | A6XX_CP_SET_MARKER_0_USES_GMEM);
+        if (streams && stageNow != 9) command1(stream, CP_SET_MARKER, setMarker0(RM6_BIN_END_OF_DRAWS) | A6XX_CP_SET_MARKER_0_USES_GMEM);
         command1(stream, CP_SKIP_IB2_ENABLE_GLOBAL, 0);
         command1(stream, CP_SET_MARKER, setMarker0(RM6_BIN_RESOLVE) | A6XX_CP_SET_MARKER_0_USES_GMEM);
         if (t.samples > 1) reg(stream, REG_A6XX_RB_BLIT_GMEM_MSAA_CNTL, samples);

@@ -11,6 +11,7 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 
 - (BOOL)darwinMemoryless { return _memoryless; }
 
+- (void)darwinKeepMemoryFor:(MTLTextureUsage)usage { _keptFor = usage; }
 - (void)darwinKeepMemoryAs:(const unsigned *)shape
 {
 	_poolable = YES;
@@ -59,7 +60,7 @@ HM_REFUSES_OUT_LOUD
 - (void)dealloc
 {
 	if (_texture != NULL && _parent == nil && _poolable && _iosurface == NULL) {
-		hm_memoryless_give(_texture, _shape[0], _shape[1], _shape[2], _shape[3], _shape[4], _usage);
+		hm_memoryless_give(_texture, _shape[0], _shape[1], _shape[2], _shape[3], _shape[4], _keptFor);
 	} else if (_texture != NULL && (_parent == nil || _ownsView)) {
 		arcturus_engine_texture_free(_texture);   /* a command buffer still using it keeps its memory */
 	}
@@ -71,6 +72,7 @@ HM_REFUSES_OUT_LOUD
 		arcturus_engine_texture_free(_turnedSurface);
 	}
 	[_parent release];
+	[_liveBuffer release];
 	if (_deallocator != nil) {
 		_deallocator(_deallocBytes, _deallocLength);
 		Block_release(_deallocator);
@@ -147,6 +149,8 @@ HM_REFUSES_OUT_LOUD
 - (NSUInteger)width                 { return arcturus_engine_texture_width(_texture); }
 - (NSUInteger)height                { return arcturus_engine_texture_height(_texture); }
 - (NSUInteger)depth                 { return arcturus_engine_texture_type(_texture) == MTLTextureType3D ? arcturus_engine_texture_depth(_texture) : 1; }
+/* what it says it is, being laid out as something else (device_textures.m) */
+- (void)darwinSayFormat:(MTLPixelFormat)format { _askedFormat = format; }
 - (MTLPixelFormat)pixelFormat       { return _ycbcr != 0 ? _ycbcrFormat : _askedFormat != 0 ? _askedFormat : (MTLPixelFormat)arcturus_engine_texture_format(_texture); }
 - (void)darwinAskedFormat:(MTLPixelFormat)format { _askedFormat = format; }
 - (MTLTextureType)textureType       { return (MTLTextureType)arcturus_engine_texture_type(_texture); }
@@ -275,56 +279,175 @@ HM_REFUSES_OUT_LOUD
 	[self darwinShadow:surface];
 }
 
+#include <arm_neon.h>
+
+/* what a row of two-plane YCbCr is made into RGBA8 with: the matrix's numbers of 16384 (luma) and 8192 (chroma) */
+struct hm_ycbcr {
+	int16_t ys, rcr, gcb, gcr, bcb;
+	uint8_t from;
+	bool    planes;                 /* the planes as they are: R Cr, G Y, B Cb */
+};
+
+static void
+hm_ycbcr_row(const struct hm_ycbcr *k, const uint8_t *yl, const uint8_t *cl, size_t w, size_t cw, uint8_t *out)
+{
+	const uint8x8_t half = vdup_n_u8(128);
+	size_t i = 0;
+
+	for (; i + 16 <= w && i / 2 + 8 <= cw; i += 16) {
+		const uint8x16_t y = vld1q_u8(yl + i);
+		const uint8x8x2_t c = vld2_u8(cl + i);
+		uint8x16x4_t o;
+
+		o.val[3] = vdupq_n_u8(255);
+		if (k->planes) {
+			o.val[0] = vcombine_u8(vzip1_u8(c.val[1], c.val[1]), vzip2_u8(c.val[1], c.val[1]));
+			o.val[1] = y;
+			o.val[2] = vcombine_u8(vzip1_u8(c.val[0], c.val[0]), vzip2_u8(c.val[0], c.val[0]));
+			vst4q_u8(out + 4 * i, o);
+			continue;
+		}
+		/* (all in 1/64ths) */
+		const int16x8_t cb = vshlq_n_s16(vreinterpretq_s16_u16(vsubl_u8(c.val[0], half)), 8);
+		const int16x8_t cr = vshlq_n_s16(vreinterpretq_s16_u16(vsubl_u8(c.val[1], half)), 8);
+		const int16x8_t r = vqrdmulhq_n_s16(cr, k->rcr), b = vqrdmulhq_n_s16(cb, k->bcb);
+		const int16x8_t g = vaddq_s16(vqrdmulhq_n_s16(cb, k->gcb), vqrdmulhq_n_s16(cr, k->gcr));
+		const uint8x16_t above = vqsubq_u8(y, vdupq_n_u8(k->from));
+		const int16x8_t y0 = vqrdmulhq_n_s16(vreinterpretq_s16_u16(vshll_n_u8(vget_low_u8(above), 7)), k->ys);
+		const int16x8_t y1 = vqrdmulhq_n_s16(vreinterpretq_s16_u16(vshll_n_u8(vget_high_u8(above), 7)), k->ys);
+
+		o.val[0] = vcombine_u8(vqrshrun_n_s16(vqaddq_s16(y0, vzip1q_s16(r, r)), 6), vqrshrun_n_s16(vqaddq_s16(y1, vzip2q_s16(r, r)), 6));
+		o.val[1] = vcombine_u8(vqrshrun_n_s16(vqsubq_s16(y0, vzip1q_s16(g, g)), 6), vqrshrun_n_s16(vqsubq_s16(y1, vzip2q_s16(g, g)), 6));
+		o.val[2] = vcombine_u8(vqrshrun_n_s16(vqaddq_s16(y0, vzip1q_s16(b, b)), 6), vqrshrun_n_s16(vqaddq_s16(y1, vzip2q_s16(b, b)), 6));
+		vst4q_u8(out + 4 * i, o);
+	}
+	for (; i < w; i++) {
+		const size_t c = MIN(i / 2, cw - 1) * 2;
+
+		if (k->planes) {
+			out[4 * i] = cl[c + 1];
+			out[4 * i + 1] = yl[i];
+			out[4 * i + 2] = cl[c];
+		} else {
+			const float y = (yl[i] < k->from ? 0 : yl[i] - k->from) * (k->ys / 16384.0f), cb = cl[c] - 128.0f, cr = cl[c + 1] - 128.0f;
+
+			out[4 * i] = hm_clamp8(y + cr * (k->rcr / 8192.0f));
+			out[4 * i + 1] = hm_clamp8(y - cb * (k->gcb / 8192.0f) - cr * (k->gcr / 8192.0f));
+			out[4 * i + 2] = hm_clamp8(y + cb * (k->bcb / 8192.0f));
+		}
+		out[4 * i + 3] = 255;
+	}
+}
+
+/* RGB8_420_2P (540) is the planes as they are, the chroma at each pixel: R Cr, G Y, B Cb. VideoToolbox's converter samples it,
+ * takes (G, B, R) as (Y, Cb, Cr) and applies the matrix itself; converted here too, the live wallpaper came out in colours it
+ * never had. In vectors and a few rows at a time, each band into the texture while it is in the cache: a pixel at a time in
+ * floating point, by way of the whole picture's 8 MB made anew, was 40 % of the window server's work under the camera's preview. */
 - (void)darwinConvertYCbCr
 {
+	enum { BAND = 16 };
 	const size_t w = arcturus_engine_texture_width(_texture), h = arcturus_engine_texture_height(_texture);
 	const uint8_t *luma = IOSurfaceGetBaseAddressOfPlane(_iosurface, 0), *chroma = IOSurfaceGetBaseAddressOfPlane(_iosurface, 1);
 	const size_t lumaRow = IOSurfaceGetBytesPerRowOfPlane(_iosurface, 0), chromaRow = IOSurfaceGetBytesPerRowOfPlane(_iosurface, 1);
 	const size_t cw = IOSurfaceGetWidthOfPlane(_iosurface, 1), ch = IOSurfaceGetHeightOfPlane(_iosurface, 1);
 	/* Kr, Kb of the matrix; G from Y = Kr R + Kg G + Kb B */
 	const float kr = _ycbcr == 2 ? 0.2126f : 0.299f, kb = _ycbcr == 2 ? 0.0722f : 0.114f, kg = 1.0f - kr - kb;
-	const float ys = _ycbcrFull ? 1.0f : 255.0f / 219.0f, yo = _ycbcrFull ? 0.0f : 16.0f, cs = _ycbcrFull ? 1.0f : 255.0f / 224.0f;
-	uint8_t *rows = malloc(w * h * 4);
+	const float ys = _ycbcrFull ? 1.0f : 255.0f / 219.0f, cs = _ycbcrFull ? 1.0f : 255.0f / 224.0f;
+	const float r = 2.0f * (1.0f - kr) * cs, b = 2.0f * (1.0f - kb) * cs;
+	const struct hm_ycbcr k = {
+		.ys = (int16_t)(ys * 16384 + 0.5f), .rcr = (int16_t)(r * 8192 + 0.5f), .bcb = (int16_t)(b * 8192 + 0.5f),
+		.gcb = (int16_t)(kb * b / kg * 8192 + 0.5f), .gcr = (int16_t)(kr * r / kg * 8192 + 0.5f),
+		.from = _ycbcrFull ? 0 : 16, .planes = _ycbcrFormat == (MTLPixelFormat)540,
+	};
+	uint8_t *rows = malloc(w * BAND * 4);
 
 	if (rows == NULL || luma == NULL || chroma == NULL || cw == 0 || ch == 0) {
 		free(rows);
 		return;
 	}
-	for (size_t j = 0; j < h; j++) {
-		const uint8_t *yl = luma + j * lumaRow, *cl = chroma + MIN(j / 2, ch - 1) * chromaRow;
-		uint8_t *out = rows + j * w * 4;
+	for (size_t j = 0; j < h; j += BAND) {
+		const size_t n = MIN((size_t)BAND, h - j);
 
-		for (size_t i = 0; i < w; i++) {
-			const size_t c = MIN(i / 2, cw - 1) * 2;
-
-			/* RGB8_420_2P (540) is the planes as they are, the chroma at each pixel: R Cr, G Y, B Cb. VideoToolbox's
-			 * converter samples it, takes (G, B, R) as (Y, Cb, Cr) and applies the matrix itself; converted here
-			 * too, the live wallpaper came out in colours it never had. */
-			if (_ycbcrFormat == (MTLPixelFormat)540) {
-				out[4 * i] = cl[c + 1];
-				out[4 * i + 1] = yl[i];
-				out[4 * i + 2] = cl[c];
-				out[4 * i + 3] = 255;
-				continue;
-			}
-			const float y = (yl[i] - yo) * ys, cb = (cl[c] - 128.0f) * cs, cr = (cl[c + 1] - 128.0f) * cs;
-			const float r = y + 2.0f * (1.0f - kr) * cr, b = y + 2.0f * (1.0f - kb) * cb;
-			const float g = (y - kr * r - kb * b) / kg;
-
-			out[4 * i] = hm_clamp8(r);
-			out[4 * i + 1] = hm_clamp8(g);
-			out[4 * i + 2] = hm_clamp8(b);
-			out[4 * i + 3] = 255;
+		for (size_t l = 0; l < n; l++) {
+			hm_ycbcr_row(&k, luma + (j + l) * lumaRow, chroma + MIN((j + l) / 2, ch - 1) * chromaRow, w, cw, rows + l * w * 4);
+		}
+		if (arcturus_engine_texture_replace(_texture, 0, (unsigned)j, (unsigned)w, (unsigned)n, rows, (uint64_t)w * 4) != 0) {
+			break;
 		}
 	}
-	(void)arcturus_engine_texture_replace(_texture, 0, 0, (unsigned)w, (unsigned)h, rows, (uint64_t)w * 4);
 	free(rows);
+}
+
+- (void)darwinSetLive:(ArcturusBuffer *)buffer offset:(NSUInteger)offset pitch:(NSUInteger)pitch rows:(NSUInteger)rows copy:(BOOL)copy
+{
+	const NSUInteger length = [buffer darwinCallerLength];
+
+	if (hm_boot_arg_set("metal_live=0") || rows == 0 || offset > length || pitch > (length - offset) / rows) {
+		return;
+	}
+	_liveBuffer = [buffer retain];
+	_liveOffset = offset;
+	_livePitch = pitch;
+	_liveRows = rows;
+	_liveCopy = copy;
+}
+
+/* a sum of the caller's rows: every line of 64 bytes up to 256 KB, and that many evenly spread of more */
+static uint64_t
+hm_live_sum(const uint8_t *bytes, size_t length)
+{
+	const size_t lines = length / 64, most = (256u << 10) / 64;
+	const size_t step = lines > most ? ((lines + most - 1) / most) | 1 : 1;
+	uint64_t a = 0x9e3779b97f4a7c15ull, b = 0xc2b2ae3d27d4eb4full;
+
+	for (size_t i = 0; i < lines; i += step) {
+		uint64_t p[8];
+
+		memcpy(p, bytes + i * 64, sizeof(p));
+		a = (a ^ p[0] ^ (p[2] << 1 | p[2] >> 63) ^ (p[4] << 7 | p[4] >> 57) ^ (p[6] << 13 | p[6] >> 51)) * 0x100000001b3ull;
+		b = (b ^ p[1] ^ (p[3] << 3 | p[3] >> 61) ^ (p[5] << 11 | p[5] >> 53) ^ (p[7] << 17 | p[7] >> 47)) * 0x9fb21c651e98df25ull;
+		a ^= a >> 29;
+		b ^= b >> 31;
+	}
+	for (size_t i = lines * 64; i < length; i++) {
+		a = (a ^ bytes[i]) * 0x100000001b3ull;
+	}
+	a ^= b * 0x9e3779b97f4a7c15ull;
+	return a != 0 ? a : 1;
+}
+
+- (void)darwinRefreshLive
+{
+	const double now = hm_now();
+	const size_t length = _livePitch * _liveRows;
+	const uint8_t *from = [_liveBuffer darwinCallerBytes] + _liveOffset;
+
+	if (now - _liveLooked < 0.002) {
+		return;                         /* (bound again in the same frame) */
+	}
+	_liveLooked = now;
+	const uint64_t sum = hm_live_sum(from, length);
+
+	if (sum == _liveSum) {
+		return;
+	}
+	if (_liveCopy) {
+		(void)arcturus_engine_texture_replace(_texture, 0, 0, arcturus_engine_texture_width(_texture), arcturus_engine_texture_height(_texture), from,
+						   (uint64_t)_livePitch);
+	} else {
+		memcpy((uint8_t *)[_liveBuffer contents] + _liveOffset, from, length);
+	}
+	_liveSum = sum;
 }
 
 - (void)darwinRefreshShadow
 {
 	if (_parent != nil) {
 		[_parent darwinRefreshShadow];   /* the rows a view reads are its parent's, copy included */
+		return;
+	}
+	if (_liveBuffer != nil) {
+		[self darwinRefreshLive];
 		return;
 	}
 	uint32_t seed;

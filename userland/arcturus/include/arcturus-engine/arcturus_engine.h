@@ -211,6 +211,8 @@ unsigned arcturus_engine_texture_samples(arcturus_engine_texture *texture);   /*
  * and USAGE as for arcturus_engine_texture_new. NULL with the reason: no such surface, a plane other than 0, a size past
  * the surface's, rows the GPU cannot take (pitch or start not a multiple of 64 bytes), a FourCC that is not the format's,
  * a depth format. */
+arcturus_engine_texture *arcturus_engine_texture_new_iosurface_tiled(arcturus_engine_device *device, unsigned surface_id, unsigned width, unsigned height,
+								    unsigned usage, uint64_t *as);   /* Texture::wrapSurfaceTiled */
 arcturus_engine_texture *arcturus_engine_texture_new_iosurface(arcturus_engine_device *device, unsigned surface_id, unsigned plane,
     unsigned pixel_format, unsigned width, unsigned height, unsigned usage);
 /* the same for a two-plane format (YCbCr8_420_2P, 500) over a '420f' or '420v' surface: CHROMA_OFFSET where the surface's
@@ -678,6 +680,15 @@ void arcturus_engine_cb_set_gmem_min_draws(arcturus_engine_cb *cb, unsigned draw
  * pass's draws before it are left out; and how many were, in CB so far */
 void arcturus_engine_cb_set_covers(arcturus_engine_cb *cb);
 unsigned arcturus_engine_cb_hidden_draws(arcturus_engine_cb *cb);
+/* the next draw's triangles are the rectangle EDGES (left, top, right, bottom, in pixels of the target, its scissor taken into
+ * account) and nothing else: if a later draw of the pass, itself such a rectangle, replaces all of it, it is left out */
+void arcturus_engine_cb_set_box(arcturus_engine_cb *cb, const float edges[4]);
+/* the next draw writes, unblended, all that the draw just before it (a rectangle too) wrote: that one is left out */
+void arcturus_engine_cb_set_drops_last(arcturus_engine_cb *cb);
+/* nothing from the next draw on reads what the last rectangle of these very EDGES (set_box) wrote: that one is left out */
+void arcturus_engine_cb_set_drops_box(arcturus_engine_cb *cb, const float edges[4]);
+/* P with the blending of colour attachment INDEX off, the same code otherwise; the caller's to free */
+arcturus_engine_program *arcturus_engine_program_new_unblended(arcturus_engine_program *p, unsigned index);
 /* GMEM only when a single-sample pass spans at most TILES tiles (CommandBuffer::setGmemMaxTiles); 0: no limit */
 void arcturus_engine_cb_set_gmem_max_tiles(arcturus_engine_cb *cb, unsigned tiles);
 /* CB's GMEM passes binned by the hardware first, each tile drawing only the draws that reach it (CommandBuffer::setGmemBinning) */

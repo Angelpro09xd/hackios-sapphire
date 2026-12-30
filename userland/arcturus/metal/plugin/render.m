@@ -72,6 +72,7 @@
 	_commandBuffer = commandBuffer;
 	_sub = sub;
 	_colorTexture = [texture retain];
+	_encoderNumber = [commandBuffer darwinEncoders];
 	_pass = *pass;
 	_frontFacingWinding = MTLWindingClockwise;   /* Metal's default */
 	_vsTexDirty = YES;
@@ -843,12 +844,327 @@
 	return m != NULL && vertices != NULL && ca_quads_covers(vertices, index, m, &port, w, h) != 0;
 }
 
+/* the rectangle that a draw of six vertices is, in pixels, for the draws of its pass that a later one hides (arcturus_engine_cb_set_box);
+ * arcturus.live's hidden=0: never */
+- (BOOL)darwinBox:(float *)edges of:(id)indexBuffer type:(MTLIndexType)type offset:(NSUInteger)offset start:(NSUInteger)start base:(NSInteger)base
+{
+	static int on = -1;
+	unsigned index[6], most = 0;
+
+	if (on < 0) {
+		on = hm_boot_arg_int("metal_hidden=", 1) != 0;
+	}
+	if (!on || _vsHighest < 3 || _pass.color0 == NULL || !ca_quads_reads(arcturus_engine_program_name([_pipeline darwinProgram]))) {
+		return NO;
+	}
+	if (indexBuffer != nil) {
+		arcturus_engine_buffer *from = [(ArcturusBuffer *)indexBuffer darwinBuffer];
+		const NSUInteger bytes = type == MTLIndexTypeUInt16 ? 2 : 4;
+		const uint8_t *at = (const uint8_t *)arcturus_engine_buffer_contents(from);
+
+		if (at == NULL || offset % bytes != 0 || offset > arcturus_engine_buffer_length(from) || arcturus_engine_buffer_length(from) - offset < 6 * bytes) {
+			return NO;
+		}
+		/* (read at once: it is the GPU's memory, which the processor's cache does not hold) */
+		uint32_t given[6];
+		memcpy(given, at + offset, 6 * bytes);
+		for (unsigned i = 0; i < 6; i++) {
+			const NSInteger v = base + (NSInteger)(bytes == 2 ? ((const uint16_t *)given)[i] : given[i]);
+
+			if (v < 0 || v > 0xffff) {
+				return NO;
+			}
+			index[i] = (unsigned)v;
+		}
+	} else {
+		for (unsigned i = 0; i < 6; i++) index[i] = (unsigned)(start + i);
+	}
+	for (unsigned i = 0; i < 6; i++) most = MAX(most, index[i]);
+	arcturus_engine_buffer *vs[HM_MAX_BUFFERS];
+	for (unsigned i = 0; i < _vsHighest; i++) vs[i] = _vsBuffers[i] != nil ? [_vsBuffers[i] darwinBuffer] : NULL;
+	const float *m = hm_vs_bytes(vs, _vsOffsets, _vsHighest, 2, 64);
+	const uint8_t *vertices = hm_vs_bytes(vs, _vsOffsets, _vsHighest, 1, ((uint64_t)most + 1) * CA_QUADS_STRIDE);
+	const double w = arcturus_engine_texture_width(_pass.color0) >> _pass.color0_level, h = arcturus_engine_texture_height(_pass.color0) >> _pass.color0_level;
+	const struct ca_paths_viewport port = _hasViewport ? (struct ca_paths_viewport){_viewport.x, _viewport.y, _viewport.width, _viewport.height}
+							     : (struct ca_paths_viewport){0, 0, w, h};
+	if (m == NULL || vertices == NULL || !ca_quads_box(vertices, index, m, &port, edges)) return NO;
+	if (_boxWhole) return YES;
+	/* (what the viewport, the scissor and the target leave of it) */
+	const float in[4] = {(float)MAX(port.x, 0), (float)MAX(port.y, 0), (float)MIN(port.x + port.w, w), (float)MIN(port.y + port.h, h)};
+	edges[0] = MAX(edges[0], in[0]), edges[1] = MAX(edges[1], in[1]), edges[2] = MIN(edges[2], in[2]), edges[3] = MIN(edges[3], in[3]);
+	if (_hasScissor) {
+		edges[0] = MAX(edges[0], (float)_scissor.x), edges[1] = MAX(edges[1], (float)_scissor.y);
+		edges[2] = MIN(edges[2], (float)(_scissor.x + _scissor.width)), edges[3] = MIN(edges[3], (float)(_scissor.y + _scissor.height));
+	}
+	return edges[2] > edges[0] && edges[3] > edges[1];
+}
+
+/*
+ * A rounded rectangle of CoreAnimation's (darwinMakeWhite) drawn in pieces, each the same draw behind a narrower scissor: the
+ * rows that have corners, and the columns at the left and right edge when those are not on a pixel's edge, by its own program;
+ * the rest, where that program can only say 1, by the one that writes white. NO: nothing drawn, to be drawn as it is.
+ * arcturus.live's rounded=0: never.
+ */
+- (BOOL)darwinRounded:(MTLPrimitiveType)primitive vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instances
+	  indexBuffer:(id)indexBuffer indexType:(MTLIndexType)type indexOffset:(NSUInteger)offset baseVertex:(NSInteger)base baseInstance:(NSUInteger)baseInstance
+{
+	unsigned index[6];
+	arcturus_engine_buffer *vs[HM_MAX_BUFFERS];
+	double x[6], y[6], u[6], v[6];
+
+	if (count != 6 || instances != 1 || primitive != MTLPrimitiveTypeTriangle || _indirectArgs != nil || _notTaken.count != 0 || _pass.visibility_mode != 0 ||
+	    _pass.color0 == NULL || _vsHighest < 4 || hm_live_int("rounded", 1) == 0) return NO;
+	if (indexBuffer != nil) {
+		if (![indexBuffer isKindOfClass:[ArcturusBuffer class]]) return NO;
+		arcturus_engine_buffer *from = [(ArcturusBuffer *)indexBuffer darwinBuffer];
+		const NSUInteger bytes = type == MTLIndexTypeUInt16 ? 2 : 4;
+		const uint8_t *at = (const uint8_t *)arcturus_engine_buffer_contents(from);
+		uint32_t given[6];
+		if (at == NULL || offset % bytes != 0 || offset > arcturus_engine_buffer_length(from) || arcturus_engine_buffer_length(from) - offset < 6 * bytes) return NO;
+		memcpy(given, at + offset, 6 * bytes);
+		for (unsigned i = 0; i < 6; i++) {
+			const NSInteger n = base + (NSInteger)(bytes == 2 ? ((const uint16_t *)given)[i] : given[i]);
+			if (n < 0 || n > 0xffff) return NO;
+			index[i] = (unsigned)n;
+		}
+	} else {
+		for (unsigned i = 0; i < 6; i++) index[i] = (unsigned)(start + i);
+	}
+	unsigned most = 0;
+	for (unsigned i = 0; i < 6; i++) most = MAX(most, index[i]);
+	for (unsigned i = 0; i < _vsHighest; i++) vs[i] = _vsBuffers[i] != nil ? [_vsBuffers[i] darwinBuffer] : NULL;
+	const uint8_t *vertices = hm_vs_bytes(vs, _vsOffsets, _vsHighest, 1, ((uint64_t)most + 1) * 48);
+	const float *given = hm_vs_bytes(vs, _vsOffsets, _vsHighest, 2, 64), *scale = hm_vs_bytes(vs, _vsOffsets, _vsHighest, 3, 16);
+	const float *corners = _fsHighest > 1 && _fsBufPtr[1] != NULL && arcturus_engine_buffer_contents(_fsBufPtr[1]) != NULL &&
+			       arcturus_engine_buffer_length(_fsBufPtr[1]) >= _fsOffsets[1] + 48
+			     ? (const float *)((const uint8_t *)arcturus_engine_buffer_contents(_fsBufPtr[1]) + _fsOffsets[1]) : NULL;
+	float m[16], t[4], c[8];
+	if (vertices == NULL || given == NULL || scale == NULL || corners == NULL) return NO;
+	memcpy(m, given, sizeof(m)), memcpy(t, scale, sizeof(t)), memcpy(c, corners + 4, sizeof(c));
+	for (unsigned i = 0; i < 8; i++) if (!(c[i] >= 0 && c[i] <= 1)) return NO;
+	const unsigned W = arcturus_engine_texture_width(_pass.color0) >> _pass.color0_level, H = arcturus_engine_texture_height(_pass.color0) >> _pass.color0_level;
+	const double px = _hasViewport ? _viewport.x : 0, py = _hasViewport ? _viewport.y : 0, pw = _hasViewport ? _viewport.width : W, ph = _hasViewport ? _viewport.height : H;
+	double l = 1e9, r = -1e9, top = 1e9, bottom = -1e9;
+	for (unsigned i = 0; i < 6; i++) {
+		float p[4], q[2];
+		memcpy(p, vertices + (size_t)index[i] * 48, 16), memcpy(q, vertices + (size_t)index[i] * 48 + [_pipeline darwinWhiteUv], 8);
+		const double w = (double)p[0] * m[3] + (double)p[1] * m[7] + (double)p[2] * m[11] + (double)p[3] * m[15];
+		if (p[3] != 1 || w != 1 || m[1] != 0 || m[4] != 0) return NO;   /* (flat, not turned) */
+		x[i] = px + ((double)p[0] * m[0] + (double)p[2] * m[8] + m[12] + 1) * 0.5 * pw;
+		y[i] = py + (1 - ((double)p[1] * m[5] + (double)p[2] * m[9] + m[13])) * 0.5 * ph;
+		u[i] = (double)q[0] * t[0] + t[2], v[i] = (double)q[1] * t[1] + t[3];
+		if (!(fabs(x[i]) < 1e6 && fabs(y[i]) < 1e6)) return NO;
+		l = MIN(l, x[i]), r = MAX(r, x[i]), top = MIN(top, y[i]), bottom = MAX(bottom, y[i]);
+	}
+	if (r - l < 64 || bottom - top < 64) return NO;
+	/* every vertex a corner of it, and the coordinate 0 to 1 across it, the same way in all six */
+	double u0 = -9, u1 = -9, v0 = -9, v1 = -9;
+	for (unsigned i = 0; i < 6; i++) {
+		const BOOL right = x[i] - l > 0.5 * (r - l), low = y[i] - top > 0.5 * (bottom - top);
+		if (fabs(x[i] - (right ? r : l)) > 0.01 || fabs(y[i] - (low ? bottom : top)) > 0.01) return NO;
+		double *a = right ? &u1 : &u0, *b = low ? &v1 : &v0;
+		if (*a == -9) *a = u[i];
+		if (*b == -9) *b = v[i];
+		if (fabs(*a - u[i]) > 1e-5 || fabs(*b - v[i]) > 1e-5) return NO;
+	}
+	if (!(fabs(u0) < 1e-4 && fabs(u1 - 1) < 1e-4)) {
+		if (!(fabs(u1) < 1e-4 && fabs(u0 - 1) < 1e-4)) return NO;
+	}
+	/* the corners: how tall, as a part of it, where the coordinate is 1 (c[1], c[3]) and where it is 0 (c[5], c[7]) */
+	const double at1 = MAX(c[1], c[3]), at0 = MAX(c[5], c[7]), h = bottom - top;
+	double above, below;
+	if (fabs(v0) < 1e-4 && fabs(v1 - 1) < 1e-4) above = at0, below = at1;
+	else if (fabs(v0 - 1) < 1e-4 && fabs(v1) < 1e-4) above = at1, below = at0;
+	else return NO;
+	const struct arcturus_engine_scissor old = _scissor;
+	const BOOL had = _hasScissor;
+	const double sl = had ? old.x : 0, st = had ? old.y : 0, sr = had ? MIN(old.x + old.width, W) : W, sb = had ? MIN(old.y + old.height, H) : H;
+	/* a pixel more each way: the program's edge is a pixel wide */
+	const double y0 = MAX(st, ceil(top + above * h) + 1), y1 = MIN(sb, floor(bottom - below * h) - 1);
+	double x0 = sl, x1 = sr;
+	if (l > sl - 1) x0 = fabs(l - rint(l)) < 0.02 ? MAX(sl, rint(l)) : ceil(l) + 1;
+	if (r < sr + 1) x1 = fabs(r - rint(r)) < 0.02 ? MIN(sr, rint(r)) : floor(r) - 1;
+	if (x1 - x0 < 32 || y1 - y0 < 16 || (x1 - x0) * (y1 - y0) < 60000) return NO;
+	const BOOL edgeL = l > sl - 1 && fabs(l - rint(l)) >= 0.02, edgeR = r < sr + 1 && fabs(r - rint(r)) >= 0.02;
+	const double part[5][4] = {{sl, st, sr, y0}, {sl, y1, sr, sb}, {sl, y0, x0, y1}, {x1, y0, sr, y1}, {x0, y0, x1, y1}};
+	_inRounded = YES;
+	_hasScissor = YES;
+	for (unsigned i = 0; i < 5; i++) {
+		if ((i == 2 && !edgeL) || (i == 3 && !edgeR)) continue;
+		if (part[i][2] <= part[i][0] || part[i][3] <= part[i][1]) continue;
+		if (part[i][3] <= top || part[i][1] >= bottom) continue;
+		_scissor = (struct arcturus_engine_scissor){(unsigned)part[i][0], (unsigned)part[i][1], (unsigned)(part[i][2] - part[i][0]), (unsigned)(part[i][3] - part[i][1])};
+		_whiteNow = i == 4;
+		[self darwinDrawOnce:primitive vertexStart:start vertexCount:count instanceCount:instances indexBuffer:indexBuffer indexType:type indexOffset:offset
+			  baseVertex:base baseInstance:baseInstance];
+	}
+	_whiteNow = NO;
+	_scissor = old;
+	_hasScissor = had;
+	_inRounded = NO;
+	return YES;
+}
+
+/*
+ * The pixels of a rectangle: those whose centres are within. NO where an edge is so near a centre that which side it falls
+ * cannot be told.
+ */
+static BOOL
+hm_box_pixels(const float e[4], int px[4])
+{
+	for (unsigned i = 0; i < 4; i++) {
+		const double c = ceil((double)e[i] - 0.5);
+		if (fabs((double)e[i] - 0.5 - rint((double)e[i] - 0.5)) < 0.02) return NO;
+		px[i] = (int)c;
+	}
+	return YES;
+}
+
+/*
+ * A shade with a hole, CoreAnimation's way (the notification centre's, the whole screen under its glass): a colour over all of
+ * attachment 1, a rectangle that makes it 0 again, the round corners about that, and attachment 1 multiplying a colour drawn over
+ * all of attachment 0. Within the hole that last one adds 0 and leaves what is there: it is drawn around the hole alone, and the
+ * rectangle that made the 0, which nothing then reads, is left out. YES when this draw was done so. (arcturus.live, hole=0: never)
+ */
+- (BOOL)darwinHole:(MTLPrimitiveType)primitive vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instances
+       indexBuffer:(id)indexBuffer indexType:(MTLIndexType)type indexOffset:(NSUInteger)offset baseVertex:(NSInteger)base baseInstance:(NSUInteger)baseInstance
+{
+	const unsigned writes = [_pipeline darwinColorWrites];
+	const BOOL plain = instances == 1 && _indirectArgs == nil && primitive == MTLPrimitiveTypeTriangle && _pass.visibility_mode == 0 && _notTaken.count == 0 && !_whiteNow;
+	const NSUInteger wide = type == MTLIndexTypeUInt16 ? 2 : 4;
+	float e[4];
+	int px[4];
+
+	if (writes == 2 && plain && count == 6 && [_pipeline darwinCutsHole]) {
+		_hole = 0;
+		if (indexBuffer == nil && start == 0 && base == 0 && hm_live_int("hole", 1) != 0 && hm_live_int("hidden", 1) != 0 &&
+		    [self darwinBox:e of:nil type:type offset:0 start:0 base:0] && hm_box_pixels(e, px) && px[2] - px[0] >= 128 && px[3] - px[1] >= 128) {
+			arcturus_engine_buffer *vs[HM_MAX_BUFFERS];
+			for (unsigned i = 0; i < _vsHighest; i++) vs[i] = _vsBuffers[i] != nil ? [_vsBuffers[i] darwinBuffer] : NULL;
+			const uint8_t *v = hm_vs_bytes(vs, _vsOffsets, _vsHighest, 1, 6 * CA_QUADS_STRIDE);
+			BOOL whole = v != NULL;
+			for (unsigned i = 0; whole && i < 6; i++) {
+				uint16_t alpha;
+				memcpy(&alpha, v + i * CA_QUADS_STRIDE + 38, 2);
+				whole = alpha == 0x3c00;
+			}
+			if (whole) memcpy(_holeBox, e, sizeof(e)), memcpy(_holePx, px, sizeof(px)), _hole = 1;
+		}
+		return NO;
+	}
+	if (_hole == 0) return NO;
+	if (writes == 2 && plain && count % 6 == 0 && count <= 96) {
+		for (NSUInteger i = 0; i < count; i += 6) {
+			_boxWhole = YES;
+			const BOOL told = [self darwinBox:e of:indexBuffer type:type offset:offset + i * wide start:start + i base:base];
+			_boxWhole = NO;
+			if (!told || !hm_box_pixels(e, px) ||
+			    !(px[2] <= _holePx[0] || px[0] >= _holePx[2] || px[3] <= _holePx[1] || px[1] >= _holePx[3])) {
+				if (hm_live_int("masks", 0) != 0) hm_print("hole: lost to %s, %lu of %lu\n", arcturus_engine_program_name([_pipeline darwinProgram]), (unsigned long)i, (unsigned long)count);
+				_hole = 0;
+				return NO;
+			}
+		}
+		return NO;
+	}
+	_hole = 0;
+	if (!plain || count != 6 || ![_pipeline darwinOverOne] || _pass.color0 == NULL || arcturus_engine_texture_samples(_pass.color0) > 1) return NO;
+	const int W = (int)(arcturus_engine_texture_width(_pass.color0) >> _pass.color0_level), H = (int)(arcturus_engine_texture_height(_pass.color0) >> _pass.color0_level);
+	const struct arcturus_engine_scissor old = _scissor;
+	const BOOL had = _hasScissor;
+	const int l = had ? (int)old.x : 0, t = had ? (int)old.y : 0, r = had ? MIN((int)(old.x + old.width), W) : W, b = had ? MIN((int)(old.y + old.height), H) : H;
+	const int x0 = MAX(l, _holePx[0]), y0 = MAX(t, _holePx[1]), x1 = MIN(r, _holePx[2]), y1 = MIN(b, _holePx[3]);
+	/* (all of the hole within this draw's scissor, or its rectangle must stay for what else may read it) */
+	if (x1 - x0 != _holePx[2] - _holePx[0] || y1 - y0 != _holePx[3] - _holePx[1]) return NO;
+	const int part[4][4] = {{l, t, r, y0}, {l, y1, r, b}, {l, y0, x0, y1}, {x1, y0, r, y1}};
+	_inHole = YES, _hasScissor = YES, _holeGoes = YES;
+	for (unsigned i = 0; i < 4; i++) {
+		if (part[i][2] <= part[i][0] || part[i][3] <= part[i][1]) continue;
+		_scissor = (struct arcturus_engine_scissor){(unsigned)part[i][0], (unsigned)part[i][1], (unsigned)(part[i][2] - part[i][0]), (unsigned)(part[i][3] - part[i][1])};
+		[self darwinDrawOnce:primitive vertexStart:start vertexCount:count instanceCount:instances indexBuffer:indexBuffer indexType:type indexOffset:offset
+			  baseVertex:base baseInstance:baseInstance];
+	}
+	if (hm_live_int("masks", 0) != 0) hm_print("hole: done [%d %d %d %d] of [%d %d %d %d]\n", x0, y0, x1, y1, l, t, r, b);
+	_inHole = NO, _hasScissor = had, _holeGoes = NO, _scissor = old;
+	return YES;
+}
+
+/*
+ * CoreAnimation's glass begins by copying what is under it out into a texture, and its first draw then puts the middle of that copy,
+ * which the glass does not bend, back where it came from: the same pixels over themselves. YES for that second one, which is not drawn;
+ * the first is noted here and drawn. (arcturus.live, copy=0: never)
+ */
+- (BOOL)darwinCopy:(MTLPrimitiveType)primitive vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instances
+       indexBuffer:(id)indexBuffer indexType:(MTLIndexType)type indexOffset:(NSUInteger)offset baseVertex:(NSInteger)base
+{
+	const char *name = arcturus_engine_program_name([_pipeline darwinProgram]);
+	const BOOL out = strcmp(name, "VfxU10Xh+TimgA2Xhfu_Isrc") == 0, back = !out && strcmp(name, "VfxU10Xh+TimgA3Xhf_IsrcCcl") == 0;
+	struct hm_same_copy *const note = [_commandBuffer darwinSameCopy];
+	float e[4];
+
+	if ((!out && !back) || _sub != NULL || count != 6 || instances != 1 || primitive != MTLPrimitiveTypeTriangle || _indirectArgs != nil || _pass.visibility_mode != 0 ||
+	    [_pipeline darwinColorWrites] != 1 || [_pipeline darwinBlends] || _notTaken.count != 0 || _fsHighestTexture < 4 || _fsTexPtr[3] == NULL || _pass.color0 == NULL ||
+	    _pass.color0_level != 0 || arcturus_engine_texture_samples(_pass.color0) > 1 || hm_live_int("copy", 1) == 0) return NO;
+	const unsigned to = (unsigned)[_colorTexture pixelFormat], from = (unsigned)[_fsTextures[3] pixelFormat];
+	if (out ? from != 80 || to != 115 : from != 115 || to != 80) return NO;
+	if (back && (note->encoder == 0 || note->encoder + 1 != _encoderNumber || note->to != (const void *)_fsTexPtr[3] || note->from != (const void *)_pass.color0 ||
+		     _pass.load_action != (unsigned)MTLLoadActionLoad)) return NO;
+	if (![self darwinBox:e of:indexBuffer type:type offset:offset start:start base:base]) return NO;
+	/* every vertex: white, and its place in the picture the one it has in the target */
+	arcturus_engine_buffer *vs[HM_MAX_BUFFERS];
+	for (unsigned i = 0; i < _vsHighest; i++) vs[i] = _vsBuffers[i] != nil ? [_vsBuffers[i] darwinBuffer] : NULL;
+	const float *m = hm_vs_bytes(vs, _vsOffsets, _vsHighest, 2, 64), *scale = hm_vs_bytes(vs, _vsOffsets, _vsHighest, 3, 16);
+	const double w = arcturus_engine_texture_width(_pass.color0), h = arcturus_engine_texture_height(_pass.color0);
+	const double sw = (double)[_fsTextures[3] width], sh = (double)[_fsTextures[3] height];
+	if (m == NULL || scale == NULL || fabs(scale[0] * sw - 1) > 1e-5 || fabs(scale[1] * sh - 1) > 1e-5 || scale[2] != 0 || scale[3] != 0 || fabs(m[0] * w - 2) > 1e-5 ||
+	    fabs(m[5] * h + 2) > 1e-5 || m[1] != 0 || m[4] != 0 || m[12] != -1 || m[13] != 1 || m[15] != 1 ||
+	    (_hasViewport && (_viewport.x != 0 || _viewport.y != 0 || _viewport.width != w || _viewport.height != h))) return NO;
+	const NSUInteger wide = type == MTLIndexTypeUInt16 ? 2 : 4;
+	const uint8_t *at = indexBuffer != nil ? (const uint8_t *)arcturus_engine_buffer_contents([(ArcturusBuffer *)indexBuffer darwinBuffer]) : NULL;   /* (-darwinBox: read the same six) */
+	for (unsigned i = 0; i < 6; i++) {
+		uint32_t n = 0;
+		if (at != NULL) memcpy(&n, at + offset + i * wide, wide); else n = (uint32_t)(start + i);
+		const float *v = hm_vs_bytes(vs, _vsOffsets, _vsHighest, 1, ((uint64_t)((NSInteger)n + (at != NULL ? base : 0)) + 1) * CA_QUADS_STRIDE);
+		uint32_t color[2];
+		if (v == NULL) return NO;
+		v += ((NSInteger)n + (at != NULL ? base : 0)) * (CA_QUADS_STRIDE / 4);
+		memcpy(color, v + 8, 8);
+		if (v[0] != v[4] || v[1] != v[5] || v[3] != 1 || color[0] != 0x3c003c00 || color[1] != 0x3c003c00) return NO;
+	}
+	if (out) {
+		note->encoder = 0;
+		if (_drawNumber != 0) return NO;
+		note->from = (const void *)_fsTexPtr[3], note->to = (const void *)_pass.color0, note->encoder = _encoderNumber;
+		memcpy(note->box, e, sizeof(e));
+		return NO;
+	}
+	if (_drawNumber != 0 || e[0] < note->box[0] || e[1] < note->box[1] || e[2] > note->box[2] || e[3] > note->box[3]) return NO;
+	if (hm_live_int("masks", 0) != 0) hm_print("copy: left out %.0f %.0f %.0f %.0f\n", e[0], e[1], e[2], e[3]);
+	return YES;
+}
+
 - (void)darwinDrawOnce:(MTLPrimitiveType)primitive vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instances
 	   indexBuffer:(id)indexBuffer indexType:(MTLIndexType)indexType indexOffset:(NSUInteger)indexOffset baseVertex:(NSInteger)baseVertex
 	  baseInstance:(NSUInteger)baseInstance
 {
+	/* (a second draw into the copy, or into anything else, by the copy's own pass: no longer the same pixels) */
+	if (_drawNumber != 0 && [_commandBuffer darwinSameCopy]->encoder == _encoderNumber) [_commandBuffer darwinSameCopy]->encoder = 0;
+	if (_drawNumber == 0 && _pipeline != nil && [self darwinCopy:primitive vertexStart:start vertexCount:count instanceCount:instances indexBuffer:indexBuffer
+							   indexType:indexType indexOffset:indexOffset baseVertex:baseVertex]) {
+		return;
+	}
+	if (!_inHole && _pipeline != nil && (_hole != 0 || [_pipeline darwinCutsHole]) &&
+	    [self darwinHole:primitive vertexStart:start vertexCount:count instanceCount:instances indexBuffer:indexBuffer indexType:indexType
+		 indexOffset:indexOffset baseVertex:baseVertex baseInstance:baseInstance]) {
+		return;
+	}
 	if (_mask.bands != 0 && !_inPathDraw && _pipeline != nil && indexBuffer == nil && _indirectArgs == nil && _notTaken.count == 0 &&
 	    [self darwinPathDraw:primitive vertexStart:start vertexCount:count instanceCount:instances baseInstance:baseInstance]) {
+		return;
+	}
+	if (!_inRounded && _pipeline != nil && [_pipeline darwinWhite] != NULL &&
+	    [self darwinRounded:primitive vertexStart:start vertexCount:count instanceCount:instances indexBuffer:indexBuffer indexType:indexType
+		    indexOffset:indexOffset baseVertex:baseVertex baseInstance:baseInstance]) {
 		return;
 	}
 	arcturus_engine_cb *cb = [self darwinCb];
@@ -904,7 +1220,7 @@
 		arcturus_engine_cb_set_vertex_textures(cb, _vsTexPtr, _vsHighestTexture, _vsSampPtr, _vsHighestSampler);
 		_vsTexDirty = NO;
 	}
-	arcturus_engine_program *program = [_pipeline darwinProgramFor:_fsBufPtr offsets:_fsOffsets count:_fsHighest];
+	arcturus_engine_program *program = _whiteNow ? [_pipeline darwinWhite] : [_pipeline darwinProgramFor:_fsBufPtr offsets:_fsOffsets count:_fsHighest];
 
 	hm_dump_config(arcturus_engine_program_name(program), _fsBufPtr, _fsOffsets, _fsHighest);
 	hm_geom(arcturus_engine_program_name(program), _vsBufPtr, _vsOffsets, _vsHighest, (unsigned)count, (unsigned)instances, (unsigned)baseInstance, &_pass);
@@ -933,9 +1249,81 @@
 		}
 		arcturus_engine_cb_set_indirect(cb, [(ArcturusBuffer *)indirectArgs darwinBuffer], (uint64_t)indirectOffset);
 	}
-	if (count == 6 && _drawNumber > 1 && instances == 1 && indirectArgs == nil && primitive == MTLPrimitiveTypeTriangle &&
+	if (!_inRounded && count == 6 && _drawNumber > 1 && instances == 1 && indirectArgs == nil && primitive == MTLPrimitiveTypeTriangle &&
 	    [self darwinCovers:indexBuffer type:indexType offset:indexOffset start:start base:baseVertex]) {
 		arcturus_engine_cb_set_covers(cb);
+	}
+	{
+		float edges[4];
+		if (count == 6 && instances == 1 && indirectArgs == nil && primitive == MTLPrimitiveTypeTriangle && _pass.visibility_mode == 0 && hm_live_int("hidden", 1) != 0 &&
+		    [self darwinBox:edges of:indexBuffer type:indexType offset:indexOffset start:start base:baseVertex]) {
+			arcturus_engine_cb_set_box(cb, edges);
+		}
+	}
+	if (hm_live_int("masks", 0) != 0 && _pass.more[0].texture != NULL) {
+		static unsigned told, toldFor;
+		if (toldFor != hm_live_generation()) toldFor = hm_live_generation(), told = 0;
+		if (told < 400 && count == 6 && (_pass.more[0].texture != NULL) && ([_pipeline darwinColorWrites] == 2 || strstr(arcturus_engine_program_name(program), "IsrcM1") != NULL)) {
+			arcturus_engine_buffer *vs[HM_MAX_BUFFERS];
+			for (unsigned i = 0; i < _vsHighest; i++) vs[i] = _vsBuffers[i] != nil ? [_vsBuffers[i] darwinBuffer] : NULL;
+			const uint32_t *v = hm_vs_bytes(vs, _vsOffsets, _vsHighest, 1, 48 * 4); char line[700] = ""; size_t at = 0;
+			for (unsigned i = 0; v != NULL && i < 24; i++) at += (size_t)snprintf(line + at, sizeof(line) - at, "%08x ", v[i]);
+			for (unsigned b = 0; b < _fsHighest && b < 4; b++) { const uint32_t *f = _fsBufPtr[b] ? arcturus_engine_buffer_contents(_fsBufPtr[b]) : NULL; if (f == NULL) continue; f = (const uint32_t *)((const uint8_t *)f + _fsOffsets[b]);
+				at += (size_t)snprintf(line + at, sizeof(line) - at, "| f%u ", b); for (unsigned i = 0; i < 6; i++) at += (size_t)snprintf(line + at, sizeof(line) - at, "%08x ", f[i]); }
+			hm_print("maskvals: %s start %lu base %ld index %d: %s\n", arcturus_engine_program_name(program), (unsigned long)start, (long)baseVertex, indexBuffer != nil, line);
+		}
+		if (told++ < 400) hm_print("masks: %s | %s| pass %ux%u loads %u %u %u stores %u %u %u\n", arcturus_engine_program_name(program), [_pipeline darwinAttachSays],
+			arcturus_engine_texture_width(_pass.more[0].texture), arcturus_engine_texture_height(_pass.more[0].texture), _pass.load_action, _pass.more[0].load_action, _pass.more[1].load_action, _pass.store_action, _pass.more[0].store_action, _pass.more[1].store_action);
+	}
+	/* A group of CoreAnimation's begins with attachment 1 set to 0 by a rectangle, and its first layer, where it is as large, is drawn over
+	 * that 0: the layer's colour itself, written, does for both (the notification centre's shade: 3.5 ms of 7). arcturus.live, fold=0: never */
+	{
+		const BOOL zeroed = _zeroed;
+		float edges[4];
+		_zeroed = NO;
+		if (indexBuffer == nil && instances == 1 && count == 4 && primitive == MTLPrimitiveTypeTriangleStrip && start == 0 && indirectArgs == nil && _pass.visibility_mode == 0 &&
+		    [_pipeline darwinColorWrites] == 2 && strncmp(arcturus_engine_program_name(program), "path_blit_vert_lph+attachment_clear_frag_lph", 44) == 0 && hm_live_int("fold", 1) != 0) {
+			arcturus_engine_buffer *vs[HM_MAX_BUFFERS];
+			for (unsigned i = 0; i < _vsHighest; i++) vs[i] = _vsBuffers[i] != nil ? [_vsBuffers[i] darwinBuffer] : NULL;
+			const float *m = hm_vs_bytes(vs, _vsOffsets, _vsHighest, 2, 64), *r = hm_vs_bytes(vs, _vsOffsets, _vsHighest, 1, (uint64_t)(baseInstance + 1) * 24);
+			const float w = arcturus_engine_texture_width(_pass.color0) >> _pass.color0_level, h = arcturus_engine_texture_height(_pass.color0) >> _pass.color0_level;
+			if (m != NULL && r != NULL && m[1] == 0 && m[4] == 0 && (!_hasViewport || (_viewport.x == 0 && _viewport.y == 0 && _viewport.width == w && _viewport.height == h))) {
+				r += (size_t)baseInstance * 6;
+				const float x0 = (r[0] * m[0] + m[12] + 1) * 0.5f * w, x1 = (r[2] * m[0] + m[12] + 1) * 0.5f * w;
+				const float y0 = (1 - (r[1] * m[5] + m[13])) * 0.5f * h, y1 = (1 - (r[3] * m[5] + m[13])) * 0.5f * h;
+				_zeroBox[0] = MAX(MIN(x0, x1), 0), _zeroBox[1] = MAX(MIN(y0, y1), 0), _zeroBox[2] = MIN(MAX(x0, x1), w), _zeroBox[3] = MIN(MAX(y0, y1), h);
+				if (_hasScissor) {
+					_zeroBox[0] = MAX(_zeroBox[0], (float)_scissor.x), _zeroBox[1] = MAX(_zeroBox[1], (float)_scissor.y);
+					_zeroBox[2] = MIN(_zeroBox[2], (float)(_scissor.x + _scissor.width)), _zeroBox[3] = MIN(_zeroBox[3], (float)(_scissor.y + _scissor.height));
+				}
+				if (_zeroBox[2] > _zeroBox[0] && _zeroBox[3] > _zeroBox[1]) _zeroed = YES, arcturus_engine_cb_set_box(cb, _zeroBox);
+			}
+		} else if (zeroed && !_whiteNow && [_pipeline darwinUnblended] != NULL && count == 6 && instances == 1 && indirectArgs == nil && primitive == MTLPrimitiveTypeTriangle &&
+			   [self darwinBox:edges of:indexBuffer type:indexType offset:indexOffset start:start base:baseVertex] && fabsf(edges[0] - _zeroBox[0]) < 0.01f &&
+			   fabsf(edges[1] - _zeroBox[1]) < 0.01f && fabsf(edges[2] - _zeroBox[2]) < 0.01f && fabsf(edges[3] - _zeroBox[3]) < 0.01f) {
+			program = [_pipeline darwinUnblended];
+			arcturus_engine_cb_set_drops_last(cb);
+			if (hm_live_int("masks", 0) != 0) hm_print("fold: done %s %.1f %.1f %.1f %.1f\n", arcturus_engine_program_name(program), edges[0], edges[1], edges[2], edges[3]);
+		} else if (hm_live_int("masks", 0) != 0 && (zeroed || strstr(arcturus_engine_program_name(program), "attachment_clear") != NULL)) {
+			float e[4] = {-1, -1, -1, -1};
+			const BOOL box = count == 6 && [self darwinBox:e of:indexBuffer type:indexType offset:indexOffset start:start base:baseVertex];
+			hm_print("fold: not, %s zeroed %d white %d twin %d count %lu inst %lu prim %lu start %lu index %d vis %d box %d (%.2f %.2f %.2f %.2f) zero (%.2f %.2f %.2f %.2f) port %d %.1f %.1f %.1f %.1f\n",
+				 arcturus_engine_program_name(program), zeroed, _whiteNow, [_pipeline darwinUnblended] != NULL, (unsigned long)count, (unsigned long)instances, (unsigned long)primitive, (unsigned long)start,
+				 indexBuffer != nil, (int)_pass.visibility_mode, box, e[0], e[1], e[2], e[3], _zeroBox[0], _zeroBox[1], _zeroBox[2], _zeroBox[3], _hasViewport, (double)_viewport.x, (double)_viewport.y, (double)_viewport.width, (double)_viewport.height);
+		}
+	}
+	if (_holeGoes) _holeGoes = NO, arcturus_engine_cb_set_drops_box(cb, _holeBox);
+	if (hm_live_int("masks", 0) != 0 && count == 6 && (strstr(arcturus_engine_program_name(program), "A2Xhfu_Isrc") != NULL || strstr(arcturus_engine_program_name(program), "_IsrcCcl") != NULL) &&
+	    _fsHighestTexture > 3 && _fsTextures[3] != nil && [_fsTextures[3] height] > 1200) {
+		arcturus_engine_buffer *vs[HM_MAX_BUFFERS];
+		for (unsigned i = 0; i < _vsHighest; i++) vs[i] = _vsBuffers[i] != nil ? [_vsBuffers[i] darwinBuffer] : NULL;
+		const float *v = hm_vs_bytes(vs, _vsOffsets, _vsHighest, 1, 6 * 48), *m = hm_vs_bytes(vs, _vsOffsets, _vsHighest, 2, 64), *x = hm_vs_bytes(vs, _vsOffsets, _vsHighest, 3, 16);
+		char line[700] = ""; size_t at = 0;
+		for (unsigned i = 0; v != NULL && i < 4; i++) at += (size_t)snprintf(line + at, sizeof(line) - at, "(%.3f %.3f uv %.5f %.5f col %08x %08x) ", v[i * 12], v[i * 12 + 1], v[i * 12 + 4], v[i * 12 + 5], ((const uint32_t *)v)[i * 12 + 8], ((const uint32_t *)v)[i * 12 + 9]);
+		if (m != NULL) at += (size_t)snprintf(line + at, sizeof(line) - at, "m %.6f %.6f %.4f %.4f ", m[0], m[5], m[12], m[13]);
+		if (x != NULL) at += (size_t)snprintf(line + at, sizeof(line) - at, "tm %.6f %.6f %.6f %.6f", x[0], x[1], x[2], x[3]);
+		hm_print("copy: %s from %p %lux%lu f%lu into %p %ux%u | %s\n", arcturus_engine_program_name(program), (void *)_fsTexPtr[3], (unsigned long)[_fsTextures[3] width], (unsigned long)[_fsTextures[3] height],
+			 (unsigned long)[_fsTextures[3] pixelFormat], (void *)_pass.color0, arcturus_engine_texture_width(_pass.color0), arcturus_engine_texture_height(_pass.color0), line);
 	}
 	const double coreBegan = hm_fps_on() ? hm_now() : 0;
 	if (indexBuffer != nil) {

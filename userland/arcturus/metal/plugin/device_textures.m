@@ -1,3 +1,4 @@
+#include <os/lock.h>
 /*
  * The device's textures.
  *
@@ -131,6 +132,40 @@ hm_surface_holds(IOSurfaceRef surface, MTLTextureDescriptor *descriptor)
 	return arcturus_engine_format_block((unsigned)[descriptor pixelFormat], &bw, &bh, &bytes) && bw == 1 && bh == 1 &&
 	       [descriptor width] <= IOSurfaceGetWidth(surface) && [descriptor height] <= IOSurfaceGetHeight(surface) &&
 	       [descriptor width] * bytes <= IOSurfaceGetBytesPerRow(surface);
+}
+
+/* whether a two-plane surface of this size is one of a moving picture's: the third of the size within two seconds */
+static BOOL
+hm_ycbcr_moving(NSUInteger width, NSUInteger height)
+{
+	static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+	static NSUInteger w, h;
+	static double since;
+	static unsigned count;
+	const double now = CFAbsoluteTimeGetCurrent();
+	BOOL moving;
+
+	os_unfair_lock_lock(&lock);
+	if (width != w || height != h || now - since > 2) {
+		count = 0;
+		w = width;
+		h = height;
+	}
+	since = now;
+	moving = ++count >= 3;
+	os_unfair_lock_unlock(&lock);
+	return moving;
+}
+
+/* whether the display's frames are compressed: settled once a process, as a surface laid out one way must not be drawn the other */
+static int
+hm_fbc(void)
+{
+	static int is;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{ is = hm_live_int("fbc", 1) != 0; });
+	return is;
 }
 
 @implementation ArcturusDevice (ArcturusTextures)
@@ -279,7 +314,24 @@ hm_surface_holds(IOSurfaceRef surface, MTLTextureDescriptor *descriptor)
 			 (unsigned long)[descriptor pixelFormat], (unsigned long)[descriptor mipmapLevelCount], (unsigned long)[descriptor sampleCount],
 			 (unsigned long)[descriptor storageMode], (unsigned long)usage, (unsigned long)[descriptor usage]);
 	}
-	const unsigned shape[5] = { (unsigned)[descriptor textureType], (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
+	/* The window server's memoryless RGBA16Float (its main pass's attachment 1, what a group's draws leave for the next to read)
+	 * could be in 8 bits a channel on a chip of 128 KiB of GMEM: 8 bytes a pixel in the tiles for 12, two tiles where there were three. Not by default: the glass keeps negative numbers there, and lost them (a light triangle in each of the App Library's boxes).
+	 * /private/var/tmp/arcturus.live narrow=0: as asked, the default (1: RGBA8Unorm, 2: RGB10A2, for a comparison) */
+	static int server = -1;
+	if (server < 0) server = strcmp(getprogname(), "backboardd") == 0;
+	unsigned laidOut = (unsigned)[descriptor pixelFormat];
+	if (server && memoryless && laidOut == MTLPixelFormatRGBA16Float && [descriptor textureType] == MTLTextureType2D) {
+		const int narrow = hm_live_int("narrow", 0);
+		if (narrow != 0) laidOut = narrow == 2 ? (unsigned)MTLPixelFormatRGB10A2Unorm : (unsigned)MTLPixelFormatRGBA8Unorm;
+	}
+	/* The same texture, compressed: a pass that is drawn in memory and not in tiles (many reads of what it drew, few draws) reads and
+	 * writes 8 bytes a pixel of it at each blended draw of a group, 5 ms for the notification centre's one flat rectangle over the
+	 * screen. The same 16 bits a channel. (arcturus.live, tight=0: linear, as before) */
+	const BOOL tight = server && memoryless && laidOut == MTLPixelFormatRGBA16Float && [descriptor textureType] == MTLTextureType2D &&
+			   [descriptor mipmapLevelCount] == 1 && [descriptor sampleCount] <= 1 && (usage & MTLTextureUsageShaderWrite) == 0 &&
+			   [descriptor width] * [descriptor height] >= 65536 && hm_compress_ok() && hm_live_int("tight", 1) != 0;
+	const MTLTextureUsage kept = usage | (tight ? (MTLTextureUsage)0x100000 : 0);   /* (kept apart from the linear ones) */
+	const unsigned shape[5] = { (unsigned)[descriptor textureType], laidOut, (unsigned)[descriptor width],
 				    (unsigned)[descriptor height], (unsigned)[descriptor mipmapLevelCount] };
 	/* the mip levels are the core's (texture.hpp: fdl6_layout's rule, which the TP follows): it refuses a count past the
 	 * bottom of the chain with the numbers */
@@ -332,10 +384,14 @@ hm_surface_holds(IOSurfaceRef surface, MTLTextureDescriptor *descriptor)
 	} else {
 		texture = NULL;
 		if (memoryless) {
-			texture = hm_memoryless_take(shape[0], shape[1], shape[2], shape[3], shape[4], usage);
+			texture = hm_memoryless_take(shape[0], shape[1], shape[2], shape[3], shape[4], kept);
+		}
+		if (texture == NULL && tight) {
+			texture = arcturus_engine_texture_new_compressed(_gpu, laidOut, (unsigned)[descriptor width], (unsigned)[descriptor height], (unsigned)usage);
+			if (texture == NULL) HM_ONCE("a memoryless texture was not made compressed: %s\n", arcturus_engine_error());
 		}
 		if (texture == NULL) {
-			texture = arcturus_engine_texture_new_levels(_gpu, (unsigned)[descriptor textureType], (unsigned)[descriptor pixelFormat],
+			texture = arcturus_engine_texture_new_levels(_gpu, (unsigned)[descriptor textureType], laidOut,
 								  (unsigned)[descriptor width], (unsigned)[descriptor height],
 								  (unsigned)[descriptor mipmapLevelCount], (unsigned)usage);
 		}
@@ -360,7 +416,8 @@ hm_surface_holds(IOSurfaceRef surface, MTLTextureDescriptor *descriptor)
 	/* (private and memoryless memory is the GPU's alone: what a pass in tiles leaves undefined there is not loaded again) */
 	arcturus_engine_texture_set_gpu_only(texture, [descriptor storageMode] == MTLStorageModePrivate || memoryless);
 	ArcturusTexture *made = [[ArcturusTexture alloc] initWithDarwinDevice:self texture:texture descriptor:descriptor usage:told];
-	if (memoryless && made != nil) [made darwinKeepMemoryAs:shape];
+	if (memoryless && made != nil) [made darwinKeepMemoryAs:shape], [made darwinKeepMemoryFor:kept];
+	if (made != nil && laidOut != (unsigned)[descriptor pixelFormat]) [made darwinSayFormat:[descriptor pixelFormat]];
 	if (swizzled) [made darwinSetSwizzle:swizzle];
 	if (made != nil && [descriptor textureType] == MTLTextureType2DMultisample && hm_target_samples([descriptor sampleCount]) != [descriptor sampleCount]) {
 		[made darwinAskedSamples:[descriptor sampleCount]];
@@ -504,7 +561,9 @@ hm_surface_holds(IOSurfaceRef surface, MTLTextureDescriptor *descriptor)
 		 * and only ever written through replace, and SpringBoard's heavy frames read a 1105x1160 one most after the
 		 * wallpaper) */
 		arcturus_engine_texture *copy = NULL;
-		if (hm_compress_ok() && [descriptor width] * [descriptor height] >= 65536) {
+		/* (but not a moving picture's: a video's surfaces come several of a size, one after the other, and the compressing is a
+		 * pass of the GPU for each frame) */
+		if (hm_compress_ok() && !hm_ycbcr_moving([descriptor width], [descriptor height]) && [descriptor width] * [descriptor height] >= 65536) {
 			copy = arcturus_engine_texture_new_compressed(_gpu, 70, (unsigned)[descriptor width], (unsigned)[descriptor height],
 								   (unsigned)MTLTextureUsageShaderRead);
 		}
@@ -527,7 +586,37 @@ hm_surface_holds(IOSurfaceRef surface, MTLTextureDescriptor *descriptor)
 		 * driver does not hold it to the usage. A surface's rows are linear, so a render target costs nothing here;
 		 * one is added wherever the core takes it for the format, and the usage asked for is the fallback. */
 		texture = NULL;
-		if ((usage & MTLTextureUsageRenderTarget) == 0) {
+		/* the display's own frames, compressed: nearly every pass of a frame draws into one, and this GPU waits for the memory more than
+		 * for anything else. The kernel says which surfaces may be ("DarwinScanout": the display controller alone reads them) and is
+		 * told how they are laid out ("DarwinTiled", which it takes back when it will not have it). (arcturus.live, fbc=0: rows) */
+		if ([descriptor pixelFormat] == MTLPixelFormatBGRA8Unorm && plane == 0 && (usage & MTLTextureUsageShaderWrite) == 0 && hm_compress_ok() && hm_fbc()) {
+			CFTypeRef may = IOSurfaceCopyValue(surface, CFSTR("DarwinScanout"));
+
+			if (may != NULL) {
+				uint64_t as = 0;
+				CFTypeRef taken = NULL;
+
+				CFRelease(may);
+				texture = arcturus_engine_texture_new_iosurface_tiled(_gpu, IOSurfaceGetID(surface), (unsigned)[descriptor width], (unsigned)[descriptor height],
+										      (unsigned)(MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget), &as);
+				if (texture != NULL) {
+					NSNumber *how = [NSNumber numberWithUnsignedLongLong:as];
+
+					IOSurfaceSetValue(surface, CFSTR("DarwinTiled"), (CFTypeRef)how);
+					taken = IOSurfaceCopyValue(surface, CFSTR("DarwinTiled"));
+				}
+				HM_ONCE("the display's frames, surface %u: %s (%#llx) %s\n", IOSurfaceGetID(surface), taken != NULL ? "compressed" : "in rows",
+					(unsigned long long)as, texture == NULL ? arcturus_engine_error() : "");
+				if (taken != NULL) {
+					CFRelease(taken);
+					usage |= MTLTextureUsageRenderTarget;
+				} else if (texture != NULL) {
+					arcturus_engine_texture_free(texture);
+					texture = NULL;
+				}
+			}
+		}
+		if (texture == NULL && (usage & MTLTextureUsageRenderTarget) == 0) {
 			texture = arcturus_engine_texture_new_iosurface(_gpu, IOSurfaceGetID(surface), (unsigned)plane, (unsigned)[descriptor pixelFormat],
 								     (unsigned)[descriptor width], (unsigned)[descriptor height],
 								     (unsigned)(usage | MTLTextureUsageRenderTarget));

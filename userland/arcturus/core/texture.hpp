@@ -265,6 +265,10 @@ public:
     };
     static std::shared_ptr<Texture> wrapSurface(Gpu& gpu, uint32_t surfaceId, const TextureDesc& desc, std::string* why,
                                                 const SurfacePlane* chroma = nullptr);
+    // A surface of the display's own, BGRA8, laid out compressed (UBWC, as make() lays out a compressed texture) in place of its rows:
+    // for the GPU and the display controller alone. AS is that layout in the words the kernel takes it by ("DarwinTiled",
+    // MiniIOSurface.h): the tiles' offset, their pitch at bit 24, the flags' at bit 40. The flags are zero as the kernel gives them.
+    static std::shared_ptr<Texture> wrapSurfaceTiled(Gpu& gpu, uint32_t surfaceId, const TextureDesc& desc, uint64_t* as, std::string* why);
     // One plane of a surface of several ('420f' and the like) as a plain colour texture: its rows ROW_BYTES apart from
     // OFFSET in the surface's memory (IOSurfaceGetBaseAddressOfPlane less IOSurfaceGetBaseAddress), PLANE_WIDTH x
     // PLANE_HEIGHT elements of ELEMENT_BYTES -- an R8 view of the luma that a kernel writes, as PosterBoard's does.

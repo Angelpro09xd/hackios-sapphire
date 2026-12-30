@@ -24,6 +24,9 @@ using namespace colour;
 using refusal::n;
 using refusal::refuse;
 
+// (turnip: tile_align_w * tile_align_h * 8 = 4 KiB, the unit of RB_MRT_BASE_GMEM; 16 KiB cost an A610 12 of its 124)
+constexpr uint32_t kGmemShareAlign = 0x1000;
+
 static void gmemFirstShares(GmemPlan* plan) {
 #ifdef ARCTURUS_ENGINE_RUST
     gmemFirstSharesRust(plan);
@@ -156,9 +159,9 @@ void gmemFirstSharesCpp(GmemPlan* plan) {
     const auto planned = [&](uint32_t i) { return p.bpp[i] != 0 && ((p.unplanned >> i) & 1) == 0; };
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) bytes += planned(i) ? p.bpp[i] : 0;
     const auto place = [&](uint32_t bpp, uint32_t* base, uint32_t* room) {
-        *base = uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu;
+        *base = uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~(kGmemShareAlign - 1);
         before += bpp;
-        *room = (uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu) - *base;
+        *room = (uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~(kGmemShareAlign - 1)) - *base;
     };
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
         if (planned(i)) place(p.bpp[i], &p.base[i], &p.room[i]);
@@ -178,6 +181,8 @@ bool gmemTilesCpp(GmemPlan* plan, const uint32_t area[4]) {
     if (p.binW == 0) {
         p.cols = divUp(alignUp(w, kTileAlignW), kTileMaxW);
         p.binW = alignUp(divUp(w, p.cols), kTileAlignW);
+        // (more of them where not one row of granules this wide fits: the 128 KiB of an A610, several attachments)
+        while (binRows(p, p.binW) < kTileAlignH && p.binW > kTileAlignW) p.binW = alignUp(divUp(w, ++p.cols), kTileAlignW);
         const uint32_t stripRows = binRows(p, p.binW);
         // (square: of the bins GMEM holds -- each height a multiple of kTileAlignH with the widest bin that fits it, a
         // multiple of kTileAlignW -- the one closest to as tall as wide, as long as they stay within a quarter more than
@@ -202,6 +207,21 @@ bool gmemTilesCpp(GmemPlan* plan, const uint32_t area[4]) {
             p.cols = divUp(w, bestW);
             p.binW = alignUp(divUp(w, p.cols), kTileAlignW);
         }
+        // (the shape that covers it in the fewest tiles: in an A610's 124 KiB a strip loses up to half of its share to the
+        // rows' alignment -- 828 x 1792 of 12 bytes a pixel in 224 tiles of 416 x 16, or in 161 of 128 x 80. Of two as many, the
+        // squarer: fewer primitives lie in several)
+        if (!p.square && kGmemBytes <= 128 * 1024) {
+            uint32_t least = stripRows >= kTileAlignH ? p.cols * divUp(h, stripRows) : ~0u, longest = std::max(p.binW, stripRows);
+            for (uint32_t cols = p.cols; cols <= divUp(w, 64); cols++) {
+                const uint32_t bw = alignUp(divUp(w, cols), kTileAlignW), bh = binRows(p, bw);
+                if (bh < kTileAlignH) continue;
+                const uint32_t tiles = divUp(w, bw) * divUp(h, bh);
+                if (tiles < least || (tiles == least && std::max(bw, bh) < longest)) {
+                    least = tiles, longest = std::max(bw, bh);
+                    p.binW = bw, p.cols = divUp(w, bw);
+                }
+            }
+        }
     } else {
         p.cols = divUp(w, p.binW);
     }
@@ -215,7 +235,7 @@ bool gmemTilesCpp(GmemPlan* plan, const uint32_t area[4]) {
 }
 
 bool gmemShareCpp(GmemPlan* plan, uint32_t touched) {
-    const uint32_t top = kGmemCcuColorOffset & ~0x3fffu;
+    const uint32_t top = kGmemCcuColorOffset & ~(kGmemShareAlign - 1);
     bool changed = false;
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
         if (plan->bpp[i] == 0) continue;

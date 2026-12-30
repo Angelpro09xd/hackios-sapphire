@@ -56,9 +56,13 @@ HM_REFUSES_OUT_LOUD
 	_deallocator = [deallocator copy];
 	_callerBytes = bytes;
 	_callerLength = length;
+	/* the window server alone: iconservicesagent's icons came out torn when its buffers were followed (Photos') */
+	_live = bytes != NULL && getprogname() != NULL && strcmp(getprogname(), "backboardd") == 0;
 }
 
 - (arcturus_engine_buffer *)darwinBuffer { return _buffer; }
+- (const uint8_t *)darwinCallerBytes { return _callerBytes; }
+- (NSUInteger)darwinCallerLength { return _callerLength; }
 
 - (void *)contents          { return arcturus_engine_buffer_contents(_buffer); }
 - (NSUInteger)length        { return (NSUInteger)arcturus_engine_buffer_length(_buffer); }
@@ -100,6 +104,7 @@ HM_REFUSES_OUT_LOUD
 {
 	MTLTextureUsage usage;
 	arcturus_engine_texture *texture;
+	BOOL copied = NO;
 
 	if (descriptor == nil || ![descriptor isKindOfClass:[MTLTextureDescriptor class]]) {
 		hm_refusal(self, _cmd, "was given no MTLTextureDescriptor; it returns nil");
@@ -118,6 +123,7 @@ HM_REFUSES_OUT_LOUD
 			"made now\n", (unsigned long)bytesPerRow, (unsigned long)offset);
 		texture = arcturus_engine_texture_new_levels([_device darwinDevice], (unsigned)[descriptor textureType], (unsigned)[descriptor pixelFormat],
 							  (unsigned)[descriptor width], (unsigned)[descriptor height], 1, (unsigned)usage);
+		copied = YES;
 		/* (the rows the copy reads, from the caller's offset at the caller's stride, inside the buffer first) */
 		if (texture != NULL && (arcturus_engine_buffer_holds_region(_buffer, (uint64_t)offset, texture, (unsigned)[descriptor width],
 									 (unsigned)[descriptor height], 0, (uint64_t)bytesPerRow, 0) != 0 ||
@@ -133,7 +139,19 @@ HM_REFUSES_OUT_LOUD
 			 (unsigned long)bytesPerRow, (unsigned long)offset, arcturus_engine_error());
 		return nil;
 	}
-	return [[ArcturusTexture alloc] initWithDarwinDevice:_device texture:texture descriptor:descriptor usage:usage];
+	ArcturusTexture *made = [[ArcturusTexture alloc] initWithDarwinDevice:_device texture:texture descriptor:descriptor usage:usage];
+	static int said;
+
+	if (_callerBytes != NULL && said < 6) {
+		said++;
+		hm_print("a texture over a no-copy buffer: %lux%lu, pixel format %lu, rows of %lu bytes from %lu%s%s\n", (unsigned long)[descriptor width],
+			 (unsigned long)[descriptor height], (unsigned long)[descriptor pixelFormat], (unsigned long)bytesPerRow, (unsigned long)offset,
+			 copied ? ", a copy" : "", _live ? ", followed" : ", not followed");
+	}
+	if (made != nil && _live && [descriptor textureType] == MTLTextureType2D) {
+		[made darwinSetLive:self offset:offset pitch:bytesPerRow rows:[descriptor height] copy:copied];
+	}
+	return made;
 }
 
 /* the SPI form QuartzCore sends: the image size beside the rows, which a single 2D level does not need */

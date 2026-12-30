@@ -98,7 +98,7 @@ public:
     size_t size() const { return words_.size(); }
     size_t capacity() const { return words_.capacity(); }
     // every draw from word FROM on made a NOP as long as it: its state stays set for what follows. How many there were
-    uint32_t dropDraws(size_t from);
+    uint32_t dropDraws(size_t from, size_t to = ~size_t(0));   // (those before word TO, where a packet begins)
     void clear() { words_.clear(); }   // (the memory stays: a stream used again grows no more)
     void reserve(size_t words) { words_.reserve(words); }
     void appendWords(const std::vector<uint32_t>& src) { appendWords(src.data(), src.size()); }

@@ -399,13 +399,18 @@ std::shared_ptr<Buffer> CommandQueue::vscBuffer(std::string* why) {
 void CommandQueue::checkVsc() {
     std::lock_guard<std::mutex> g(lock_);
     if (vsc_ == nullptr || vsc_->contents() == nullptr) return;
-    const uint32_t word = *reinterpret_cast<const volatile uint32_t*>(static_cast<const uint8_t*>(vsc_->contents()) + 32ull * render::kVscDrawPitch + render::kVscOverflowAt);
+    const uint32_t word = *reinterpret_cast<const volatile uint32_t*>(static_cast<const uint8_t*>(vsc_->contents()) + uint64_t(a6xx::kNumVscPipes) * render::kVscDrawPitch + render::kVscOverflowAt);
     if (word != 0) vscOverflowed_ = true;
 }
 
 bool CommandQueue::preferGmem(uint64_t key) {
     std::lock_guard<std::mutex> g(lock_);
     return tile_choice::prefersTiles(noted(tune_, key));
+}
+
+bool CommandQueue::likeDemotes(uint64_t key) {
+    std::lock_guard<std::mutex> g(lock_);
+    return tile_choice::demotes(noted(tune_, key));
 }
 
 bool CommandQueue::likeVerdict(uint64_t key) {
@@ -513,6 +518,16 @@ std::vector<CommandBuffer::PassTime> CommandBuffer::passTimes() const {
         out[i].us = t[2 * i + 1] > t[2 * i] ? double(t[2 * i + 1] - t[2 * i]) / 19.2 : 0.0;
     }
     return out;
+}
+
+size_t CommandBuffer::passTime(size_t i, PassTime& t) const {
+    if (profileStamps_ == nullptr) return 0;
+    if (i < profiled_.size()) {
+        const auto* s = static_cast<const uint64_t*>(profileStamps_->contents());
+        t = profiled_[i];
+        t.us = s[2 * i + 1] > s[2 * i] ? double(s[2 * i + 1] - s[2 * i]) / 19.2 : 0.0;
+    }
+    return profiled_.size();
 }
 
 Gpu& CommandBuffer::gpu() const { return queue_.gpu(); }
@@ -698,8 +713,8 @@ std::shared_ptr<Texture> CommandQueue::nullTexture(std::string* why) {
 
 namespace {
 // the A635's SP cores and fibers an SP (freedreno_devices.py, the 7c+ Gen 3 entry: num_ccu 2, fibers_per_sp 128 * 2 * 16)
-constexpr uint32_t kSpCores = 2;
-constexpr uint32_t kFibersPerSp = 128 * 2 * 16;
+constexpr uint32_t kSpCores = a6xx::kNumSpCores;
+constexpr uint32_t kFibersPerSp = a6xx::kFibersPerSp;
 }  // namespace
 
 std::shared_ptr<Buffer> CommandQueue::privateMemory(uint32_t bytes, bool perWave, PrivateMemory* out, std::string* why) {

@@ -28,7 +28,7 @@ hm_fps_draws(void)
 		 * metal_fps= of a line) */
 		on = hm_boot_arg_set("metal_fps=draws") || hm_boot_arg_set("metal_fps=timeline,draws");
 	}
-	return on != 0;
+	return on != 0 || hm_live_int("draws", 0) != 0;
 }
 
 /* boot-arg metal_gmem_draws=N: GMEM for a pass whose like had at least N draws in the frame before
@@ -48,8 +48,11 @@ hm_gmem_draws(void)
 			draws = atoi(val);
 		}
 	}
-	return (unsigned)draws;
+	return hm_live_int("gmem", 1) == 0 ? 0 : (unsigned)hm_live_int("gmem_draws", draws);
 }
+
+/* (or arcturus.live's fps=1, or its passes=N: looked at once a command buffer, hm_fps_look -- hm_fps_on is asked at every draw) */
+static int fpsLive;
 
 BOOL
 hm_fps_on(void)
@@ -59,7 +62,15 @@ hm_fps_on(void)
 	if (on < 0) {
 		on = hm_boot_arg_set("metal_fps");
 	}
-	return on != 0;
+	return on != 0 || __atomic_load_n(&fpsLive, __ATOMIC_RELAXED) != 0;
+}
+
+void
+hm_fps_look(void)
+{
+	const int live = hm_live_int("fps", 0) != 0 || hm_live_int("passes", 0) != 0;
+
+	if (live != __atomic_load_n(&fpsLive, __ATOMIC_RELAXED)) __atomic_store_n(&fpsLive, live, __ATOMIC_RELAXED);
 }
 
 /* one buffer done (GPU seconds, commit-to-completion seconds, what it held) or one frame presented (present set) */
@@ -109,15 +120,16 @@ hm_fps_note(BOOL present, double gpu, double latency, arcturus_engine_cb *cb)
 				if (passesOn < 0) {
 					passesOn = hm_boot_arg_set("metal_fps=passes");
 				}
-				int n = passesOn ? arcturus_engine_cb_pass_time(cb, 0, NULL, NULL, NULL, NULL, NULL) : 0;
+				const int livePasses = hm_live_int("passes", 0);   /* (one buffer in so many) */
+				int n = passesOn || livePasses ? arcturus_engine_cb_pass_time(cb, 0, NULL, NULL, NULL, NULL, NULL) : 0;
 				double total = 0, us;
 				unsigned kind, width, height, draws;
 				for (int i = 0; i < n; i++) {
 					arcturus_engine_cb_pass_time(cb, (unsigned)i, &kind, &width, &height, &draws, &us);
 					total += us;
 				}
-				if (n > 0 && total >= 4000 && seen++ % 200 == 0) {
-					hm_print("passes: %d passes, %.2f ms on the GPU\n", n, total / 1e3);
+				if (n > 0 && total >= 4000 && seen++ % (livePasses > 0 ? (unsigned)livePasses : 200) == 0) {
+					hm_print("passes: %d passes, %.2f ms on the GPU, %u draws left out\n", n, total / 1e3, arcturus_engine_cb_hidden_draws(cb));
 					for (int i = 0; i < n; i++) {
 						arcturus_engine_cb_pass_time(cb, (unsigned)i, &kind, &width, &height, &draws, &us);
 						unsigned attached = 0, touched = 0, fetches = 0, barriers = 0;
@@ -126,6 +138,34 @@ hm_fps_note(BOOL present, double gpu, double latency, arcturus_engine_cb *cb)
 						hm_print("passes:   %2d kind %u %ux%u draws %u (%u fetching, %u barriers) tiles %d attached %#x touched %#x %.3f ms\n", i,
 							 kind, width, height, draws, fetches, barriers, arcturus_engine_cb_pass_tiles(cb, (unsigned)i), attached, touched,
 							 us / 1e3);
+					}
+				}
+			}
+			/* (/var/tmp/arcturus.live, frame_ms=N frame_n=K draws=1: whole buffers over N ms, one in K, eight of them, every
+			 * draw of every pass) */
+			static unsigned wholeShown, wholeSeen, wholeFor;
+			if (wholeFor != hm_live_generation()) wholeFor = hm_live_generation(), wholeShown = wholeSeen = 0;
+			const int wholeMs = hm_live_int("frame_ms", 0), wholeEvery = hm_live_int("frame_n", 1);
+			if (wholeMs > 0 && wholeShown < 8) {
+				const int n = arcturus_engine_cb_pass_time(cb, 0, NULL, NULL, NULL, NULL, NULL);
+				double total = 0, us;
+				unsigned kind, width, height, draws;
+				for (int p = 0; p < n; p++) arcturus_engine_cb_pass_time(cb, (unsigned)p, &kind, &width, &height, &draws, &us), total += us;
+				if (total >= wholeMs * 1e3 && wholeSeen++ % (unsigned)(wholeEvery > 0 ? wholeEvery : 1) == 0) {
+					wholeShown++;
+					hm_print("whole: %d passes, %.1f ms\n", n, total / 1e3);
+					int last = -1;
+					for (unsigned i = 0;; i++) {
+						const char *name = NULL;
+						unsigned pass, area[4];
+						double dus = 0;
+						if (arcturus_engine_cb_draw_place(cb, i, &pass, area) <= (int)i || arcturus_engine_cb_draw_time(cb, i, &name, &dus) <= (int)i) break;
+						if ((int)pass != last) {
+							last = (int)pass;
+							arcturus_engine_cb_pass_time(cb, pass, &kind, &width, &height, &draws, &us);
+							hm_print("whole: pass %u, %ux%u, %u draws, %.0f us\n", pass, width, height, draws, us);
+						}
+						hm_print("whole:   %s %.0f us over %ux%u at (%u,%u)\n", name, dus, area[2] - area[0] + 1, area[3] - area[1] + 1, area[0], area[1]);
 					}
 				}
 			}
@@ -164,7 +204,8 @@ hm_fps_note(BOOL present, double gpu, double latency, arcturus_engine_cb *cb)
 						heavyUs = atoi(val) * 1000.0;
 					}
 				}
-				if ((slowUs > heavyUs && !hm_fps.heavyShown) || few || main) {
+				const int liveHeavy = hm_live_int("heavy_ms", 0);
+				if ((slowUs > (liveHeavy > 0 ? liveHeavy * 1000.0 : heavyUs) && !hm_fps.heavyShown) || few || main) {
 					hm_fps.heavyShown = YES;
 					hm_print("fps: ... a heavy pass, %.1f ms%s%s; its draws:\n", slowUs / 1e3,
 						 arcturus_engine_cb_pass_sysmem_why(cb, slow)[0] != 0 ? ", in sysmem: " : "", arcturus_engine_cb_pass_sysmem_why(cb, slow));
@@ -184,7 +225,8 @@ hm_fps_note(BOOL present, double gpu, double latency, arcturus_engine_cb *cb)
 			}
 			/* (metal_fps=draws: the draws of a sysmem pass of 4 draws or fewer over 0.5 ms, 24 such passes -- one draw that
 			 * costs a millisecond is its shader's doing or its size's) */
-			static unsigned lightShown;
+			static unsigned lightShown, lightFor;
+			if (lightFor != hm_live_generation()) lightFor = hm_live_generation(), lightShown = 0;
 			if (hm_fps_draws() && lightShown < 24) {
 				const int n = arcturus_engine_cb_pass_time(cb, 0, NULL, NULL, NULL, NULL, NULL);
 				for (int p = 0; p < n && lightShown < 24; p++) {

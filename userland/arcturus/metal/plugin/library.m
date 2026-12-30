@@ -64,6 +64,7 @@ hm_functions_encode_from_metadata(void)
 		SEL reflected = sel_getUid("newArgumentEncoderWithBufferIndex:reflection:");
 		Method m;
 
+		hm_stitch_hook();
 		if (c == Nil) {
 			hm_print("no _MTLFunction class: argument encoders from functions stay Metal's own\n");
 			return;

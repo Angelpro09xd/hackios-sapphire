@@ -196,7 +196,7 @@ bool CommandBuffer::appendGrouped(pm4::Stream& to, const draw_packets::Draw& d, 
 // Whether a draw whose triangles cover the window leaves nothing of what the pass's draws before it did to the attachments
 // in DRAWN: every pixel is written, whole, and nothing of what was there is read. An Apple GPU finds this out for each pixel
 // before it shades any; an Adreno shades every layer. iOS 27's default wallpaper begins with four such fills of the screen.
-static bool hides(const Program& program, const RenderPass& pass, const Draw& d, uint32_t drawn) {
+static bool replaces(const Program& program, const RenderPass& pass, const Draw& d, uint32_t drawn) {
     if (!program.rasterizes || program.fs.fbRead != 0 || program.fs.hasKill != 0 || program.fs.writesSmask != 0 || program.fs.dualSrcBlend != 0 ||
         program.alphaToCoverage || pass.depth != nullptr || pass.stencil != nullptr || d.visibilityMode != 0) {
         return false;
@@ -206,6 +206,23 @@ static bool hides(const Program& program, const RenderPass& pass, const Draw& d,
         const ColorBlend& b = i == 0 ? program.blend : program.moreBlend[i - 1];
         if (((render::drawnAttachments(program, pass) >> i) & 1) == 0 || b.enabled || (b.writeMask & 0xf) != 0xf) return false;
     }
+    return true;
+}
+
+// Whether the pixels of a rectangle of edges A are all pixels of one of edges B: a pixel is drawn when its centre is inside.
+// Edge by edge: A's no further out than B's, or, the two rounded against each other by what the GPU's 1/16 may move them,
+// at the same pixel or further in.
+static bool within(const float a[4], const float b[4]) {
+    constexpr float kSame = 0.002f, kSnap = 0.0625f;
+    for (int i = 0; i < 2; i++) {
+        if (!(a[i] >= b[i] - kSame || std::ceil(a[i] - 0.5f - kSnap) >= std::ceil(b[i] - 0.5f + kSnap))) return false;
+        if (!(a[i + 2] <= b[i + 2] + kSame || std::ceil(a[i + 2] - 0.5f + kSnap) <= std::ceil(b[i + 2] - 0.5f - kSnap))) return false;
+    }
+    return true;
+}
+
+static bool hides(const Program& program, const RenderPass& pass, const Draw& d, uint32_t drawn) {
+    if (!replaces(program, pass, d, drawn)) return false;
     const auto [w, h] = render::windowOf(pass);
     uint32_t a[4];
     return render::drawArea(pass, d, a) && a[0] == 0 && a[1] == 0 && a[2] + 1 >= w && a[3] + 1 >= h;
@@ -213,8 +230,8 @@ static bool hides(const Program& program, const RenderPass& pass, const Draw& d,
 
 bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const Draw& d, const Bindings& vsBindings, const Bindings& fsBindings,
                          const render::Options& options) {
-    const bool covers = covers_;
-    covers_ = false;
+    const bool covers = covers_, boxed = boxed_, last = dropsLast_, gone = dropsBox_;
+    covers_ = false, boxed_ = false, dropsLast_ = false, dropsBox_ = false;
     if (status_ > kEnqueued) {
         return fail("draw after commit");
     }
@@ -400,6 +417,10 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             const tile_choice::Way way = tile_choice::way(choice);
             dual = way == tile_choice::kBoth;
             gmem = dual || way == tile_choice::kTiles;
+            if (gmem && tuneKey != 0 && pass.depth == nullptr && pass.stencil == nullptr && queue_.likeDemotes(tuneKey)) {
+                gmem = dual = promoted = false;
+                gmemWhy_ = "its like took less in memory";
+            }
             if (way == tile_choice::kLight) gmemWhy_ = "its like weighed " + std::to_string(choice.peak) + " at most lately (draws, fetching ones weighted)";
             if (way == tile_choice::kHeld) gmemWhy_ = "its like weighed " + std::to_string(choice.last) + " lately (draws, fetching ones weighted)";
         } else if (gmem && tuning_) {
@@ -619,8 +640,11 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         }
     }
     // the draw as numbers: checked here, its words made where they go to
+    // (LIKETHELAST leaves the program's words out, its immediates among them: they are still loaded where every draw's state
+    // runs. Not in draw-state groups: a tile the draw before does not reach skips that draw's groups, and the resources' group
+    // rebuilt without the immediates left the shader with another's -- black glass edges and shadows on the A610, 27.12)
     const draw_packets::Draw* own = render::drawInPass(0, program, pass, d, *vsb, *fsb, vsProgram, fsProgram, table.gpuAddress(), table.contents(), &why, encodeOptions,
-                                                       gmem ? &plan : nullptr, afterFetch, staticsOk && staticFound < 0, staticFound >= 0 || likeTheLast);
+                                                       gmem ? &plan : nullptr, afterFetch, staticsOk && staticFound < 0, staticFound >= 0 || (likeTheLast && !groupedNow));
     if (own == nullptr) {
         gmemClears_ = 0;
         return refuseWork(why);
@@ -713,6 +737,39 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         hiddenDraws_ += open_->gmem ? open_->bodies.dropDraws(0) : stream_.dropDraws(open_->from);
         if (open_->dual) open_->sysStream.dropDraws(0);
         open_->drawn = 0;
+        open_->boxes.clear();
+    } else if (boxed && !open_->boxes.empty() && !open_->stores && !open_->wroteSsbo && !open_->counted && !profileDraws_ && box_[2] - box_[0] >= 32 &&
+               box_[3] - box_[1] >= 32 && pass.color0 != nullptr && pass.color0->samples() <= 1 && replaces(program, pass, d, open_->drawn)) {
+        // (part of the target: each earlier draw all of whose pixels this one replaces. What a draw between the two read of
+        // the earlier one's colour is replaced too, or was not its colour: every attachment drawn so far is written here)
+        size_t kept = 0;
+        for (const OpenPass::Box& b : open_->boxes) {
+            if (within(b.edges, box_)) {
+                hiddenDraws_ += open_->gmem ? open_->bodies.dropDraws(b.at, b.end) : stream_.dropDraws(b.at, b.end);
+                if (open_->dual) open_->sysStream.dropDraws(b.sysAt, b.sysEnd);
+            } else {
+                open_->boxes[kept++] = b;
+            }
+        }
+        open_->boxes.resize(kept);
+    }
+    if (last && !profileDraws_ && !open_->boxes.empty() && !open_->counted) {
+        const OpenPass::Box b = open_->boxes.back();
+        if (b.end == (open_->gmem ? open_->bodies.size() : stream_.size()) && (!open_->dual || b.sysEnd == open_->sysStream.size())) {
+            hiddenDraws_ += open_->gmem ? open_->bodies.dropDraws(b.at, b.end) : stream_.dropDraws(b.at, b.end);
+            if (open_->dual) open_->sysStream.dropDraws(b.sysAt, b.sysEnd);
+            open_->boxes.pop_back();
+        }
+    }
+    if (gone && !profileDraws_ && !open_->counted) {
+        for (size_t i = open_->boxes.size(); i-- > 0;) {
+            const OpenPass::Box b = open_->boxes[i];
+            if (std::memcmp(b.edges, dropBox_, sizeof dropBox_) != 0) continue;
+            hiddenDraws_ += open_->gmem ? open_->bodies.dropDraws(b.at, b.end) : stream_.dropDraws(b.at, b.end);
+            if (open_->dual) open_->sysStream.dropDraws(b.sysAt, b.sysEnd);
+            open_->boxes.erase(open_->boxes.begin() + std::ptrdiff_t(i));
+            break;
+        }
     }
     open_->drawn |= render::drawnAttachments(program, pass);
     open_->counted = open_->counted || d.visibilityMode != 0;
@@ -767,12 +824,18 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             snprintf(w, sizeof w, " s%zu:%x", i, sm->words[0]);
             dt.name += w;
         }
+        if (boxed) {
+            char w[64];
+            snprintf(w, sizeof w, " [%.1f %.1f %.1f %.1f]", double(box_[0]), double(box_[1]), double(box_[2]), double(box_[3]));
+            dt.name += w;
+        }
         dt.pass = profiled_.empty() ? 0 : uint32_t(profiled_.size() - 1);
         render::drawArea(pass, d, dt.area);
         if (timed) dt.slot = int32_t(timedDraws_++);
         drawsProfiled_.push_back(dt);
         if (timed) drawStamp(uint32_t(2 * dt.slot));
     }
+    const size_t wordsAt = into.size(), sysAt = open_->sysStream.size();
     if (open_->gmem && open_->grouped) {
         if (!staticsOk) open_->nonStatic = true;
         const StaticUse su{staticFound, &staticKey, staticHash};
@@ -794,6 +857,10 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             open_->sysStream.nop(0);
             draw_packets::write(open_->sysStream, nullptr, *ownSys);
         }
+    }
+    if (boxed && open_->boxes.size() < 256) {
+        OpenPass::Box b{{box_[0], box_[1], box_[2], box_[3]}, wordsAt, into.size(), sysAt, open_->sysStream.size()};
+        open_->boxes.push_back(b);
     }
     if (timed) drawStamp(uint32_t(2 * (timedDraws_ - 1) + 1));
     counts_.draws++;
@@ -1200,6 +1267,7 @@ void CommandBuffer::retirePass() {
     pm4::Stream bodies = std::move(p.bodies), sys = std::move(p.sysStream), head = std::move(p.headGmem);
     registers::Shadow regs = std::move(p.regs), bodyRegs = std::move(p.bodyRegs);
     std::vector<uint8_t> key = std::move(p.staticKey);
+    std::vector<OpenPass::Box> boxes = std::move(p.boxes);
     draw_groups::State groups = std::move(p.groups);
     p = OpenPass{};
     groups.clear();
@@ -1216,6 +1284,8 @@ void CommandBuffer::retirePass() {
     p.regs = std::move(regs);
     p.bodyRegs = std::move(bodyRegs);
     p.staticKey = std::move(key);
+    boxes.clear();
+    p.boxes = std::move(boxes);
     sparePass_ = std::move(open_);
 }
 

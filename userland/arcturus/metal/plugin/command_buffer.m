@@ -151,6 +151,7 @@ hm_new_cb(ArcturusCommandQueue *queue)
 		return NULL;
 	}
 	arcturus_engine_cb_skip_refused(cb, !hm_strict());
+	hm_fps_look();
 	arcturus_engine_cb_set_profile(cb, hm_fps_on());
 	arcturus_engine_cb_set_gmem(cb, hm_gmem_on() || hm_gmem_draws() != 0);
 	arcturus_engine_cb_set_gmem_min_draws(cb, hm_gmem_draws());
@@ -432,8 +433,12 @@ HM_REFUSES_OUT_LOUD
 
 /* --- the encoders --- */
 
+- (struct hm_same_copy *)darwinSameCopy { return &_sameCopy; }
+- (unsigned)darwinEncoders { return _encoders; }
+
 - (id)computeCommandEncoder
 {
+	_encoders++;
 	_surfacesUnknown = YES;
 	return [[[ArcturusComputeCommandEncoder alloc] initWithDarwinCommandBuffer:self] autorelease];
 }
@@ -453,6 +458,7 @@ HM_REFUSES_OUT_LOUD
 
 - (id)blitCommandEncoder
 {
+	_encoders++;
 	_surfacesUnknown = YES;
 	return [[[ArcturusBlitCommandEncoder alloc] initWithDarwinCommandBuffer:self] autorelease];
 }
@@ -468,6 +474,7 @@ HM_REFUSES_OUT_LOUD
  * no clearer in the earlier plug-in, and a nil texture in a drawable was what cost it most -- here the nil is said.) */
 - (id)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor
 {
+	_encoders++;
 	struct arcturus_engine_render_pass pass;
 	ArcturusTexture *texture = nil;
 	char why[256];
@@ -514,6 +521,7 @@ HM_REFUSES_OUT_LOUD
 /* a parallel encoder splits one pass across threads, each sub-encoder its own object (ArcturusParallelRenderCommandEncoder) */
 - (id)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor
 {
+	_encoders++;
 	struct arcturus_engine_render_pass pass;
 	ArcturusTexture *texture = nil;
 	char why[256];

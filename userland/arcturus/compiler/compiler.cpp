@@ -1569,8 +1569,8 @@ bool functionReflection(const void* bitcode, size_t size, std::string* text, std
     void* mem = ralloc_context(nullptr);
     const char* out = nullptr;
     const char* error = nullptr;
-    const int n = air_module_reflection(mem, bitcode, size, &out, &error);
-    if (n < 0) {
+    // (a [[stitchable]] function is no stage: what it takes is listed in its own way, air_to_nir.c's stitch_type)
+    if (air_module_reflection(mem, bitcode, size, &out, &error) < 0 && air_module_stitch_reflection(mem, bitcode, size, &out, &error) < 0) {
         ralloc_free(mem);
         return refuse(why, std::string("the front end could not read the function's arguments: ") + (error ? error : "no reason given"));
     }

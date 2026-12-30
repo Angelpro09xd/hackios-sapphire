@@ -24,6 +24,7 @@ int ca_quads_reads(const char *program);
 
 /* whether the two triangles of the six vertices numbered in INDEX, of VERTICES (as many as they name, CA_QUADS_STRIDE bytes
  * each) through MATRIX and VIEWPORT, cover every pixel of a target WIDTH x HEIGHT; 0 where that cannot be told */
+int ca_quads_box(const uint8_t *vertices, const unsigned index[6], const float matrix[16], const struct ca_paths_viewport *viewport, float edges[4]);
 int ca_quads_covers(const uint8_t *vertices, const unsigned index[6], const float matrix[16], const struct ca_paths_viewport *viewport,
 	double width, double height);
 

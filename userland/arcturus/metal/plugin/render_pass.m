@@ -553,7 +553,7 @@ hm_gmem_on(void)
 			on = atoi(val) != 0;
 		}
 	}
-	return on != 0;
+	return hm_live_int("gmem", on) != 0;
 }
 
 /*
