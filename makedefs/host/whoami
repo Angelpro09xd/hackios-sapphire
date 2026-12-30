@@ -1,0 +1,4 @@
+#!/bin/sh
+# Who builds this kernel, as config/newvers.pl writes it into the version every program can read: not the name of an account
+# on the machine it was built on. XNU_BUILDER=NAME says another.
+echo "${XNU_BUILDER:-darwin}"
