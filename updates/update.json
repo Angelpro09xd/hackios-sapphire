@@ -1,23 +1,23 @@
 {
  "format": 1,
- "number": 2,
- "version": "27.2.2",
- "name": "iOS 27.2.2 Sapphire",
+ "number": 3,
+ "version": "27.2.3",
+ "name": "iOS 27.2.3 Sapphire",
  "publisher": "HackiOS Sapphire",
  "needs": 0,
  "delete": [],
  "parts": [
   {
    "type": "boot",
-   "url": "https://github.com/Angelpro09xd/hackios-sapphire/releases/download/27.2-2/sapphire-2-boot.xz",
-   "size": 10348144,
-   "sha256": "9f4adae090ccfa2a023d0b10c373a2a5c36441efafbdd49fe65e6f3ae65d37fe",
+   "url": "https://github.com/Angelpro09xd/hackios-sapphire/releases/download/27.2-3/sapphire-3-boot.xz",
+   "size": 10352500,
+   "sha256": "2d6eb0313e584c96048fbbe229ac8b48989c5306ca39b68e043c6dc4b47091db",
    "unpacked_size": 134217728,
-   "unpacked_sha256": "40fedfa2244df233eee927b924f90b6b5b0d7b449003e4e4f81e2ec26b44b511"
+   "unpacked_sha256": "11d7d3e1c309bcffd64a6340ac1ed500a99c370b7976bec6dd4ef4eeb5796de3"
   },
   {
    "type": "files",
-   "url": "https://github.com/Angelpro09xd/hackios-sapphire/releases/download/27.2-2/sapphire-2-files.xz",
+   "url": "https://github.com/Angelpro09xd/hackios-sapphire/releases/download/27.2-3/sapphire-3-files.xz",
    "size": 10216,
    "sha256": "4d059a5ee907dd09eaf07750dacf8fd32d00146aa114b3d3dc67a0d0414558e9",
    "unpacked_size": 102400,
@@ -26,7 +26,7 @@
  ],
  "date": "2026-12-31",
  "notes": {
-  "en": "<ul><li>The “Android” button in iOS goes back to Android again.</li><li>iOS can also be updated from Sapphire Duo, in Android.</li><li>The camera is kept when updating.</li></ul>\n",
-  "es": "<ul><li>El botón «Android» de iOS ya vuelve a Android.</li><li>iOS se puede actualizar también desde Sapphire Duo, en Android.</li><li>La cámara se conserva al actualizar.</li></ul>\n"
+  "en": "<ul><li>The fingerprint sensor works: iOS uses your phone's own factory calibration.</li><li>The “Android” button in iOS goes back to Android.</li><li>The camera is kept when updating.</li></ul>\n",
+  "es": "<ul><li>La huella funciona: iOS usa la calibración de fábrica del sensor de tu teléfono.</li><li>El botón «Android» de iOS vuelve a Android.</li><li>La cámara se conserva al actualizar.</li></ul>\n"
  }
 }
