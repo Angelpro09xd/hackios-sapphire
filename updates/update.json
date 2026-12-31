@@ -1,32 +1,32 @@
 {
  "format": 1,
- "number": 6,
- "version": "27.2.6",
- "name": "iOS 27.2.6 Sapphire",
+ "number": 8,
+ "version": "27.2.8",
+ "name": "iOS 27.2.8 Sapphire",
  "publisher": "HackiOS Sapphire",
  "needs": 0,
  "delete": [],
  "parts": [
   {
    "type": "boot",
-   "url": "https://github.com/Angelpro09xd/hackios-sapphire/releases/download/27.2-6/sapphire-6-boot.xz",
-   "size": 10525352,
-   "sha256": "30ce6e11c8b465da0e9b51d4c974b76cbeaf57f2a3313d9e49730f58cd00475b",
+   "url": "https://github.com/Angelpro09xd/hackios-sapphire/releases/download/27.2-8/sapphire-8-boot.xz",
+   "size": 10537572,
+   "sha256": "9bc3a2e8f51a0e65d873c8054228c4ba34b10ee358c11f1939fa8509a401f78c",
    "unpacked_size": 134217728,
-   "unpacked_sha256": "f9f09ca78207574e35f22583ef448376b8b365bacf36e0c83c56e5cf138a75fe"
+   "unpacked_sha256": "02e400533171d9738dd961492d5eb1b942551a9edbdb3cd8d94506133b378b85"
   },
   {
    "type": "files",
-   "url": "https://github.com/Angelpro09xd/hackios-sapphire/releases/download/27.2-6/sapphire-6-files.xz",
-   "size": 10216,
-   "sha256": "4d059a5ee907dd09eaf07750dacf8fd32d00146aa114b3d3dc67a0d0414558e9",
-   "unpacked_size": 102400,
-   "unpacked_sha256": "79988c70d1664efdc8b18bfbcd6665c4ef4b7ba5ba4b22dac6920592da10de88"
+   "url": "https://github.com/Angelpro09xd/hackios-sapphire/releases/download/27.2-8/sapphire-8-files.xz",
+   "size": 28228,
+   "sha256": "928f2d1dba2eb41a3f634cdc40933d9d99401b61f3b700a78e6fb766ee1cc63c",
+   "unpacked_size": 215040,
+   "unpacked_sha256": "5d6a2b18cf82143ea2a5bb5022ed5a761404270f5de0d0cd7a4ce77cceebb509"
   }
  ],
  "date": "2026-12-31",
  "notes": {
-  "en": "<ul><li>The camera works on phones where iOS was installed from HyperOS too.</li></ul>\n",
-  "es": "<ul><li>La cámara funciona aunque iOS se instalara desde HyperOS.</li></ul>\n"
+  "en": "<ul><li>New Diagnostics app: if something goes wrong, it sends an encrypted report to the project's author and gives you a code. Nothing is sent unless you press Send.</li><li>Wi-Fi: the iPhone no longer stays offline after another phone's hotspot is turned off and on.</li></ul>\n",
+  "es": "<ul><li>Nueva app Diagnóstico: si algo falla, envía un informe cifrado al autor del proyecto y te da un código. Nada se envía si no lo pulsas.</li><li>Wi-Fi: el iPhone ya no se queda sin conexión al apagar y encender el punto de acceso de otro móvil.</li></ul>\n"
  }
 }
