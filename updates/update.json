@@ -1,23 +1,23 @@
 {
  "format": 1,
- "number": 4,
- "version": "27.2.4",
- "name": "iOS 27.2.4 Sapphire",
+ "number": 6,
+ "version": "27.2.6",
+ "name": "iOS 27.2.6 Sapphire",
  "publisher": "HackiOS Sapphire",
  "needs": 0,
  "delete": [],
  "parts": [
   {
    "type": "boot",
-   "url": "https://github.com/Angelpro09xd/hackios-sapphire/releases/download/27.2-4/sapphire-4-boot.xz",
-   "size": 10352728,
-   "sha256": "7d380750114e6f51af98bceddd7db52b0fb37c0cf566c9aba65ffc96cf3159f3",
+   "url": "https://github.com/Angelpro09xd/hackios-sapphire/releases/download/27.2-6/sapphire-6-boot.xz",
+   "size": 10525352,
+   "sha256": "30ce6e11c8b465da0e9b51d4c974b76cbeaf57f2a3313d9e49730f58cd00475b",
    "unpacked_size": 134217728,
-   "unpacked_sha256": "ca8618acf877cb09ed0d21540dec17bc45841f97df892c7660dd3550109f115f"
+   "unpacked_sha256": "f9f09ca78207574e35f22583ef448376b8b365bacf36e0c83c56e5cf138a75fe"
   },
   {
    "type": "files",
-   "url": "https://github.com/Angelpro09xd/hackios-sapphire/releases/download/27.2-4/sapphire-4-files.xz",
+   "url": "https://github.com/Angelpro09xd/hackios-sapphire/releases/download/27.2-6/sapphire-6-files.xz",
    "size": 10216,
    "sha256": "4d059a5ee907dd09eaf07750dacf8fd32d00146aa114b3d3dc67a0d0414558e9",
    "unpacked_size": 102400,
@@ -26,7 +26,7 @@
  ],
  "date": "2026-12-31",
  "notes": {
-  "en": "<ul><li>The Camera app is back: it went missing when updating from 27.2.1.</li><li>The fingerprint sensor works with your phone's own calibration.</li><li>The “Android” button in iOS goes back to Android.</li></ul>\n",
-  "es": "<ul><li>Vuelve la app Cámara, que desaparecía al actualizar desde la 27.2.1.</li><li>La huella funciona con la calibración de tu teléfono.</li><li>El botón «Android» de iOS vuelve a Android.</li></ul>\n"
+  "en": "<ul><li>The camera works on phones where iOS was installed from HyperOS too.</li></ul>\n",
+  "es": "<ul><li>La cámara funciona aunque iOS se instalara desde HyperOS.</li></ul>\n"
  }
 }
