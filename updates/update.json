@@ -1,23 +1,23 @@
 {
  "format": 1,
- "number": 9,
- "version": "27.2.9",
- "name": "iOS 27.2.9 Sapphire",
+ "number": 10,
+ "version": "27.2.10",
+ "name": "iOS 27.2.10 Sapphire",
  "publisher": "HackiOS Sapphire",
  "needs": 0,
  "delete": [],
  "parts": [
   {
    "type": "boot",
-   "url": "https://github.com/Angelpro09xd/hackios-sapphire/releases/download/27.2-9/sapphire-9-boot.xz",
-   "size": 10568536,
-   "sha256": "46ba6811078c61fb1fc7ff86af05ffc28980723ca13e2e5e3dc21b96b5ced443",
+   "url": "https://github.com/Angelpro09xd/hackios-sapphire/releases/download/27.2-10/sapphire-10-boot.xz",
+   "size": 10585112,
+   "sha256": "2945e1de19432c9d7905eb28f77337117647a889702915dd3b8c5fd2cc825f96",
    "unpacked_size": 134217728,
-   "unpacked_sha256": "be3eae4f218b99c1b82609a446d81b907465b2a318578e15e7a726f8d1ab7ade"
+   "unpacked_sha256": "a7d026b43b0765841355ed234ee78efbe32c3077fc89b0ed743d21f9a756e1c1"
   },
   {
    "type": "files",
-   "url": "https://github.com/Angelpro09xd/hackios-sapphire/releases/download/27.2-9/sapphire-9-files.xz",
+   "url": "https://github.com/Angelpro09xd/hackios-sapphire/releases/download/27.2-10/sapphire-10-files.xz",
    "size": 28228,
    "sha256": "928f2d1dba2eb41a3f634cdc40933d9d99401b61f3b700a78e6fb766ee1cc63c",
    "unpacked_size": 215040,
@@ -26,7 +26,7 @@
  ],
  "date": "2026-12-31",
  "notes": {
-  "en": "<ul><li>Camera: it works on phones with the other front camera (GC16B3C). If the front one fails, the back one still works.</li></ul>\n",
-  "es": "<ul><li>Cámara: funciona en los móviles con la otra cámara frontal (GC16B3C). Si la frontal falla, la trasera sigue funcionando.</li></ul>\n"
+  "en": "<ul><li>Wi-Fi: much faster right after airplane mode. If you lose the connection, send a report.</li><li>Keyboard: fixed a fault that could lose letters when typing fast with both thumbs.</li><li>Wallpaper: fixed a fault that could leave the screen black with a photo. If it still happens, send a report.</li><li>Screenshots: the thumbnail and the editor open again.</li><li>Japanese, Korean and Urdu: their letters are shown instead of question marks. They are downloaded from Apple by Wi-Fi (61 MB) after the update.</li><li>Camera: a focus motor that does not answer no longer interrupts the picture.</li></ul>\n",
+  "es": "<ul><li>Wi-Fi: mucho más rápido justo después del modo avión. Si te quedas sin conexión, manda un informe.</li><li>Teclado: corregido un fallo que podía perder letras al escribir rápido con los dos pulgares.</li><li>Fondo de pantalla: corregido un fallo que podía dejar la pantalla en negro al poner una foto. Si te sigue pasando, manda un informe.</li><li>Capturas de pantalla: la miniatura y el editor vuelven a abrirse.</li><li>Japonés, coreano y urdu: se ven sus letras en vez de signos de interrogación. Se descargan solas de Apple por Wi-Fi (61 MB) después de actualizar.</li><li>Cámara: un motor de enfoque que no responde ya no corta la imagen.</li></ul>\n"
  }
 }
