@@ -1,0 +1,32 @@
+{
+ "format": 1,
+ "number": 2,
+ "version": "27.2.2",
+ "name": "iOS 27.2.2 Sapphire",
+ "publisher": "HackiOS Sapphire",
+ "needs": 0,
+ "delete": [],
+ "parts": [
+  {
+   "type": "boot",
+   "url": "https://github.com/Angelpro09xd/hackios-sapphire/releases/download/27.2-2/sapphire-2-boot.xz",
+   "size": 10348144,
+   "sha256": "9f4adae090ccfa2a023d0b10c373a2a5c36441efafbdd49fe65e6f3ae65d37fe",
+   "unpacked_size": 134217728,
+   "unpacked_sha256": "40fedfa2244df233eee927b924f90b6b5b0d7b449003e4e4f81e2ec26b44b511"
+  },
+  {
+   "type": "files",
+   "url": "https://github.com/Angelpro09xd/hackios-sapphire/releases/download/27.2-2/sapphire-2-files.xz",
+   "size": 10216,
+   "sha256": "4d059a5ee907dd09eaf07750dacf8fd32d00146aa114b3d3dc67a0d0414558e9",
+   "unpacked_size": 102400,
+   "unpacked_sha256": "79988c70d1664efdc8b18bfbcd6665c4ef4b7ba5ba4b22dac6920592da10de88"
+  }
+ ],
+ "date": "2026-12-31",
+ "notes": {
+  "en": "<ul><li>The “Android” button in iOS goes back to Android again.</li><li>iOS can also be updated from Sapphire Duo, in Android.</li><li>The camera is kept when updating.</li></ul>\n",
+  "es": "<ul><li>El botón «Android» de iOS ya vuelve a Android.</li><li>iOS se puede actualizar también desde Sapphire Duo, en Android.</li><li>La cámara se conserva al actualizar.</li></ul>\n"
+ }
+}
