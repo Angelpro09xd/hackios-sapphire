@@ -1,23 +1,23 @@
 {
  "format": 1,
- "number": 8,
- "version": "27.2.8",
- "name": "iOS 27.2.8 Sapphire",
+ "number": 9,
+ "version": "27.2.9",
+ "name": "iOS 27.2.9 Sapphire",
  "publisher": "HackiOS Sapphire",
  "needs": 0,
  "delete": [],
  "parts": [
   {
    "type": "boot",
-   "url": "https://github.com/Angelpro09xd/hackios-sapphire/releases/download/27.2-8/sapphire-8-boot.xz",
-   "size": 10537572,
-   "sha256": "9bc3a2e8f51a0e65d873c8054228c4ba34b10ee358c11f1939fa8509a401f78c",
+   "url": "https://github.com/Angelpro09xd/hackios-sapphire/releases/download/27.2-9/sapphire-9-boot.xz",
+   "size": 10568536,
+   "sha256": "46ba6811078c61fb1fc7ff86af05ffc28980723ca13e2e5e3dc21b96b5ced443",
    "unpacked_size": 134217728,
-   "unpacked_sha256": "02e400533171d9738dd961492d5eb1b942551a9edbdb3cd8d94506133b378b85"
+   "unpacked_sha256": "be3eae4f218b99c1b82609a446d81b907465b2a318578e15e7a726f8d1ab7ade"
   },
   {
    "type": "files",
-   "url": "https://github.com/Angelpro09xd/hackios-sapphire/releases/download/27.2-8/sapphire-8-files.xz",
+   "url": "https://github.com/Angelpro09xd/hackios-sapphire/releases/download/27.2-9/sapphire-9-files.xz",
    "size": 28228,
    "sha256": "928f2d1dba2eb41a3f634cdc40933d9d99401b61f3b700a78e6fb766ee1cc63c",
    "unpacked_size": 215040,
@@ -26,7 +26,7 @@
  ],
  "date": "2026-12-31",
  "notes": {
-  "en": "<ul><li>New Diagnostics app: if something goes wrong, it sends an encrypted report to the project's author and gives you a code. Nothing is sent unless you press Send.</li><li>Wi-Fi: the iPhone no longer stays offline after another phone's hotspot is turned off and on.</li></ul>\n",
-  "es": "<ul><li>Nueva app Diagnóstico: si algo falla, envía un informe cifrado al autor del proyecto y te da un código. Nada se envía si no lo pulsas.</li><li>Wi-Fi: el iPhone ya no se queda sin conexión al apagar y encender el punto de acceso de otro móvil.</li></ul>\n"
+  "en": "<ul><li>Camera: it works on phones with the other front camera (GC16B3C). If the front one fails, the back one still works.</li></ul>\n",
+  "es": "<ul><li>Cámara: funciona en los móviles con la otra cámara frontal (GC16B3C). Si la frontal falla, la trasera sigue funcionando.</li></ul>\n"
  }
 }
