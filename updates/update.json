@@ -1,32 +1,32 @@
 {
  "format": 1,
- "number": 10,
- "version": "27.2.10",
- "name": "iOS 27.2.10 Sapphire",
+ "number": 12,
+ "version": "27.2.12",
+ "name": "iOS 27.2.12 Sapphire",
  "publisher": "HackiOS Sapphire",
  "needs": 0,
  "delete": [],
  "parts": [
   {
    "type": "boot",
-   "url": "https://github.com/Angelpro09xd/hackios-sapphire/releases/download/27.2-10/sapphire-10-boot.xz",
-   "size": 10585112,
-   "sha256": "2945e1de19432c9d7905eb28f77337117647a889702915dd3b8c5fd2cc825f96",
+   "url": "https://github.com/Angelpro09xd/hackios-sapphire/releases/download/27.2-12/sapphire-12-boot.xz",
+   "size": 10610228,
+   "sha256": "d911856899c80d5df0119d924750ea9df35f6af95d02372fc0d40fdbec937b8f",
    "unpacked_size": 134217728,
-   "unpacked_sha256": "a7d026b43b0765841355ed234ee78efbe32c3077fc89b0ed743d21f9a756e1c1"
+   "unpacked_sha256": "972245e85c1ccb1a653b1f8669250f29bf58f5318cf6dfc6cf72ea0b78fcdb8b"
   },
   {
    "type": "files",
-   "url": "https://github.com/Angelpro09xd/hackios-sapphire/releases/download/27.2-10/sapphire-10-files.xz",
+   "url": "https://github.com/Angelpro09xd/hackios-sapphire/releases/download/27.2-12/sapphire-12-files.xz",
    "size": 28228,
    "sha256": "928f2d1dba2eb41a3f634cdc40933d9d99401b61f3b700a78e6fb766ee1cc63c",
    "unpacked_size": 215040,
    "unpacked_sha256": "5d6a2b18cf82143ea2a5bb5022ed5a761404270f5de0d0cd7a4ce77cceebb509"
   }
  ],
- "date": "2026-12-31",
+ "date": "2027-01-01",
  "notes": {
-  "en": "<ul><li>Wi-Fi: much faster right after airplane mode. If you lose the connection, send a report.</li><li>Keyboard: fixed a fault that could lose letters when typing fast with both thumbs.</li><li>Wallpaper: fixed a fault that could leave the screen black with a photo. If it still happens, send a report.</li><li>Screenshots: the thumbnail and the editor open again.</li><li>Japanese, Korean and Urdu: their letters are shown instead of question marks. They are downloaded from Apple by Wi-Fi (61 MB) after the update.</li><li>Camera: a focus motor that does not answer no longer interrupts the picture.</li></ul>\n",
-  "es": "<ul><li>Wi-Fi: mucho más rápido justo después del modo avión. Si te quedas sin conexión, manda un informe.</li><li>Teclado: corregido un fallo que podía perder letras al escribir rápido con los dos pulgares.</li><li>Fondo de pantalla: corregido un fallo que podía dejar la pantalla en negro al poner una foto. Si te sigue pasando, manda un informe.</li><li>Capturas de pantalla: la miniatura y el editor vuelven a abrirse.</li><li>Japonés, coreano y urdu: se ven sus letras en vez de signos de interrogación. Se descargan solas de Apple por Wi-Fi (61 MB) después de actualizar.</li><li>Cámara: un motor de enfoque que no responde ya no corta la imagen.</li></ul>\n"
+  "en": "<ul><li>Hotspot: the phone can share its connection by Wi-Fi (Settings > Personal Hotspot). Tried with another device; with a SIM's own data it still needs more testing.</li><li>Wired headphones: iOS now sees them: the sound moves to them, with their own volume, and the music pauses when they are unplugged. New, and so far only tried with a simulated plug: reports are welcome.</li><li>Wi-Fi: the signal bars no longer stay grey while connected, and they follow the signal.</li><li>Carrier: when the network only gives its number (such as 51011), its name is shown (XL Axiata).</li><li>Apps: large apps open sooner (Spotify, TikTok).</li><li>Graphics: moving drawings in some apps (Spotify's) ask much less of the graphics chip.</li><li>System: a fault fixed that could leave the accessibility service stuck.</li></ul>\n",
+  "es": "<ul><li>Compartir internet: el móvil puede compartir su conexión por Wi-Fi (Ajustes > Punto de acceso personal). Probado con otro dispositivo; con los datos de la SIM aún necesita más pruebas.</li><li>Auriculares de cable: iOS ya los reconoce: el sonido pasa a ellos, con su propio volumen, y la música se pausa al desenchufarlos. Es nuevo y de momento solo se ha probado con un enchufe simulado: se agradecen informes.</li><li>Wi-Fi: las rayas de la señal ya no se quedan en gris con la red conectada, y cambian según la cobertura.</li><li>Operador: si la red solo da su número (por ejemplo 51011), se muestra su nombre (XL Axiata).</li><li>Apps: las apps grandes se abren antes (Spotify, TikTok).</li><li>Gráficos: los dibujos en movimiento de algunas apps (los de Spotify) cargan mucho menos el chip gráfico.</li><li>Sistema: corregido un fallo que podía dejar bloqueado el servicio de accesibilidad.</li></ul>\n"
  }
 }
